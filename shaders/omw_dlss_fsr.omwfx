@@ -1,0 +1,335 @@
+uniform_int uUpscalerBackend {
+    header = "Super Resolution (DLSS / FSR)";
+    display_name = "Upscaler (0=Off, 1=Auto, 2=DLSS-SR, 3=FSR 3.1/4)";
+    description = "0 = Native (Off), 1 = Auto (DLSS-SR on NVIDIA RTX, FSR 4 ML on RX 9000 / FSR 3.1.6 on older AMD/Intel), 2 = NVIDIA DLSS-SR (falls back to FSR on non-RTX), 3 = AMD FSR 4 / 3.1.6.";
+    default = 1;
+    min = 0;
+    max = 3;
+    step = 1;
+}
+
+uniform_int uQualityMode {
+    display_name = "Quality (0=NativeAA/DLAA, 1=Qual, 2=Bal, 3=Perf, 4=UPerf, 5=Custom)";
+    description = "0 = 100% NativeAA/DLAA, 1 = 67% Quality, 2 = 58% Balanced, 3 = 50% Performance, 4 = 33% Ultra Perf, 5 = Custom Scale below.";
+    default = 1;
+    min = 0;
+    max = 5;
+    step = 1;
+}
+
+uniform_float uCustomScale {
+    display_name = "Custom Render Scale";
+    description = "Per-dimension render scale used when Quality Mode = 5 (0.33 = 33%, 1.0 = 100%).";
+    default = 0.67;
+    min = 0.33;
+    max = 1.0;
+    step = 0.01;
+}
+
+uniform_int uDlssPreset {
+    display_name = "DLSS Preset (0=Auto, 1=K, 2=J, 3=M, 4=L)";
+    description = "Auto uses DLSS 4.5 Preset M on RTX 40/50 (native FP8, linear-HDR accurate), Preset K on RTX 20/30 (fast), and Preset L for Ultra Perf.";
+    default = 0;
+    min = 0;
+    max = 4;
+    step = 1;
+}
+
+uniform_float uUpSharpness {
+    display_name = "FSR RCAS Sharpness";
+    description = "AMD FSR 3.1 built-in RCAS sharpening strength (0.0 = off, 1.0 = max).";
+    default = 0.25;
+    min = 0.0;
+    max = 1.0;
+    step = 0.05;
+}
+
+uniform_float uMipBiasOffset {
+    display_name = "Texture MIP Bias Offset";
+    description = "Extra MIP LOD bias added to automatic log2(renderScale) bias (-0.5 recommended for crisp textures; 0 = exact scale compensation).";
+    default = -0.5;
+    min = -2.0;
+    max = 1.0;
+    step = 0.1;
+}
+
+uniform_bool uLinearHdr {
+    display_name = "Linear HDR Upscaling";
+    description = "Decodes OpenMW's extended sRGB FP16 scene to linear light before DLSS/FSR and re-encodes afterwards (recommended for both SDR and HDR).";
+    default = true;
+}
+
+uniform_int uFgBackend {
+    header = "Frame Generation (DLSS-G / FSR 3.1/4)";
+    display_name = "FG Backend (0=Auto, 1=DLSS-G, 2=FSR FG)";
+    description = "0 = Auto (DLSS-G on RTX 40/50, FSR 4/3.1 FG on AMD/Intel/RTX 20-30), 1 = NVIDIA DLSS-G (auto-falls back to FSR if unsupported), 2 = AMD FSR 4 ML (RX 9000) / FSR 3.1 FG (2x, any DX12 GPU).";
+    default = 0;
+    min = 0;
+    max = 2;
+    step = 1;
+}
+
+uniform_int uFgMode {
+    display_name = "FG Mode (0=Off, 1=Fixed, 2=Dynamic MFG)";
+    description = "0 = Off, 1 = On (2x-6x on DLSS-G, 2x on FSR 3.1), 2 = Dynamic Multi-Frame Gen (RTX 50 DLSS-G; acts as Fixed on other GPUs).";
+    default = 0;
+    min = 0;
+    max = 2;
+    step = 1;
+}
+
+uniform_int uFgMultiplier {
+    display_name = "Frame Multiplier (2x - 6x)";
+    description = "Used when FG Mode = 1 (Fixed). Clamped automatically to your GPU max (RTX 50 = up to 6x, RTX 40 = 2x, FSR 3.1 FG = 2x).";
+    default = 2;
+    min = 2;
+    max = 6;
+    step = 1;
+}
+
+uniform_float uFgDynamicTargetFps {
+    display_name = "Dynamic Target FPS (0 = Monitor Hz)";
+    description = "Used when FG Mode = 2 (Dynamic MFG). 0 auto-detects your display refresh rate.";
+    default = 0.0;
+    min = 0.0;
+    max = 480.0;
+    step = 5.0;
+}
+
+uniform_int uReflexMode {
+    display_name = "NVIDIA Reflex (0=Off, 1=On, 2=On+Boost)";
+    description = "Low-latency pacing for NVIDIA DLSS Frame Generation (automatically enforced at >= On while DLSS-G is active).";
+    default = 2;
+    min = 0;
+    max = 2;
+    step = 1;
+}
+
+uniform_bool uFgUiRecomp {
+    display_name = "UI Recomposition (Anti-Smear HUD)";
+    description = "Separates MyGUI HUD/menus from the 3D scene so crosshair, text, and health bars stay sharp during Frame Generation.";
+    default = true;
+}
+
+uniform_int uUpDebugView {
+    header = "Diagnostics";
+    display_name = "Upscaler Debug (0=Off, 1=Split, 2=RawBilinear, 3=MV, 4=Depth)";
+    description = "0 = Off, 1 = Split screen (Left=Bilinear render-res, Right=DLSS/FSR), 2 = Raw render-res bilinear, 3 = Unjittered MV direction, 4 = Raw Reverse-Z Depth.";
+    default = 0;
+    min = 0;
+    max = 4;
+    step = 1;
+}
+
+uniform_int uFgDebugView {
+    display_name = "FG Debug (0=Off,1=MV,2=Speed,3=Depth,4=UIMask,5=UI)";
+    description = "Inspects exact D3D12 buffers fed to Frame Gen: 1=MV direction, 2=MV speed heatmap, 3=Reverse-Z depth, 4=UI Alpha mask, 5=Separated UI only.";
+    default = 0;
+    min = 0;
+    max = 5;
+    step = 1;
+}
+
+render_target RT_UpMeta {
+    width = 20;
+    height = 1;
+    internal_format = rgba32f;
+    source_type = float;
+    source_format = rgba;
+    min_filter = nearest;
+    mag_filter = nearest;
+}
+
+render_target RT_UpColor {
+    internal_format = rgba16f;
+    source_type = half_float;
+    source_format = rgba;
+    min_filter = nearest;
+    mag_filter = nearest;
+    wrap_s = clamp_to_edge;
+    wrap_t = clamp_to_edge;
+}
+
+render_target RT_UpDepth {
+    internal_format = r32f;
+    source_type = float;
+    source_format = red;
+    min_filter = nearest;
+    mag_filter = nearest;
+    wrap_s = clamp_to_edge;
+    wrap_t = clamp_to_edge;
+}
+
+render_target RT_UpMvec {
+    internal_format = rg16f;
+    source_type = float;
+    source_format = rg;
+    min_filter = nearest;
+    mag_filter = nearest;
+    wrap_s = clamp_to_edge;
+    wrap_t = clamp_to_edge;
+}
+
+shared {
+    float up_clamp_finite(float x, float hi)
+    {
+        return (x > 0.0) ? ((x < hi) ? x : hi) : 0.0;
+    }
+
+    vec3 up_decode_linear(vec3 c, bool linearize)
+    {
+        // Clamp BEFORE pow(2.2) to 150.0 (150^2.2 = 61294 < FP16 max 65504) so bright emissives never overflow to Inf.
+        float hi = linearize ? 150.0 : 65504.0;
+        vec3 s = vec3(
+            up_clamp_finite(c.r, hi),
+            up_clamp_finite(c.g, hi),
+            up_clamp_finite(c.b, hi)
+        );
+        return linearize ? pow(s, vec3(2.2)) : s;
+    }
+}
+
+fragment up_meta(target=RT_UpMeta) {
+    omw_In vec2 omw_TexCoord;
+
+    void main()
+    {
+        const float OPENMW_UPSCALER_META_PASS = 1.0;
+        int idx = int(gl_FragCoord.x);
+        vec4 v = vec4(0.0);
+        if      (idx == 0)  v = omw.projectionMatrix[0];
+        else if (idx == 1)  v = omw.projectionMatrix[1];
+        else if (idx == 2)  v = omw.projectionMatrix[2];
+        else if (idx == 3)  v = omw.projectionMatrix[3];
+        else if (idx == 4)  v = omw.viewMatrix[0];
+        else if (idx == 5)  v = omw.viewMatrix[1];
+        else if (idx == 6)  v = omw.viewMatrix[2];
+        else if (idx == 7)  v = omw.viewMatrix[3];
+        else if (idx == 8)  v = omw.invViewMatrix[0];
+        else if (idx == 9)  v = omw.invViewMatrix[1];
+        else if (idx == 10) v = omw.invViewMatrix[2];
+        else if (idx == 11) v = omw.invViewMatrix[3];
+        else if (idx == 12) v = omw.eyePos;
+        else if (idx == 13)
+        {
+#if (OMW_REVERSE_Z == 1)
+            float revZ = 1.0;
+#else
+            float revZ = 0.0;
+#endif
+            v = vec4(omw.near, omw.far, omw.isInterior ? 1.0 : 0.0, revZ);
+        }
+        else if (idx == 14) v = vec4(float(uUpscalerBackend), float(uQualityMode), uCustomScale, float(uDlssPreset));
+        else if (idx == 15) v = vec4(uUpSharpness, uMipBiasOffset, uLinearHdr ? 1.0 : 0.0, float(uUpDebugView));
+        else if (idx == 16) v = vec4(float(uFgBackend), float(uFgMode), float(uFgMultiplier), uFgDynamicTargetFps);
+        else if (idx == 17) v = vec4(float(uReflexMode), uFgUiRecomp ? 1.0 : 0.0, float(uFgDebugView), 20260401.0);
+        omw_FragColor = v;
+    }
+}
+
+fragment up_color(target=RT_UpColor) {
+    omw_In vec2 omw_TexCoord;
+
+    void main()
+    {
+        const float OPENMW_UPSCALER_COLOR_PASS = 1.0;
+        if (uUpscalerBackend == 0)
+        {
+            omw_FragColor = vec4(0.0);
+            return;
+        }
+        vec2 sceneUv = gl_FragCoord.xy / omw.resolution;
+        vec3 raw = omw_GetLastShader(sceneUv).rgb;
+        omw_FragColor = vec4(up_decode_linear(raw, uLinearHdr), 1.0);
+    }
+}
+
+fragment up_depth(target=RT_UpDepth) {
+    omw_In vec2 omw_TexCoord;
+
+    void main()
+    {
+        const float OPENMW_UPSCALER_DEPTH_PASS = 1.0;
+        if (uUpscalerBackend == 0 && uFgMode == 0 && uFgDebugView == 0)
+        {
+            omw_FragColor = vec4(0.0);
+            return;
+        }
+        vec2 sceneUv = gl_FragCoord.xy / omw.resolution;
+        float rawDepth = omw_Texture2D(omw_SamplerDepth, sceneUv).r;
+        omw_FragColor = vec4(rawDepth, 0.0, 0.0, 1.0);
+    }
+}
+
+fragment up_mvec(target=RT_UpMvec) {
+    omw_In vec2 omw_TexCoord;
+
+    uniform vec2 omwUpRenderRes;
+    uniform vec2 omwUpJitterNdc;
+
+    void main()
+    {
+        const float OPENMW_UPSCALER_MVEC_PASS = 1.0;
+        if (uUpscalerBackend == 0 && uFgMode == 0 && uFgDebugView == 0)
+        {
+            omw_FragColor = vec4(0.0);
+            return;
+        }
+        vec2 rRes = (omwUpRenderRes.x > 1.0 && omwUpRenderRes.y > 1.0) ? omwUpRenderRes : omw.resolution;
+        vec2 sceneUv = gl_FragCoord.xy / omw.resolution;
+        vec2 renderUv = gl_FragCoord.xy / rRes;
+
+        float rawDepth = omw_Texture2D(omw_SamplerDepth, sceneUv).r;
+
+        vec2 ndcJittered = renderUv * 2.0 - 1.0;
+        vec2 ndcUnjittered = ndcJittered - omwUpJitterNdc;
+
+#if (OMW_REVERSE_Z == 1)
+        bool isSky = (rawDepth <= 1e-6);
+        float clipZ = rawDepth;
+#else
+        bool isSky = (rawDepth >= 0.999999);
+        float clipZ = rawDepth * 2.0 - 1.0;
+#endif
+
+        vec4 prevClip;
+        if (isSky)
+        {
+            // Pure rotational reprojection for infinite sky (zero false parallax when strafing)
+            vec4 clipSky = vec4(ndcUnjittered, 0.5, 1.0);
+            vec4 viewSky = omw.invProjectionMatrix * clipSky;
+            vec3 dir = normalize((omw.invViewMatrix * vec4(viewSky.xyz / viewSky.w, 0.0)).xyz);
+            prevClip = omw.projectionMatrix * (omw.prevViewMatrix * vec4(dir, 0.0));
+        }
+        else
+        {
+            vec4 clipCur = vec4(ndcUnjittered, clipZ, 1.0);
+            vec4 world4 = omw.invViewMatrix * (omw.invProjectionMatrix * clipCur);
+            vec3 worldPos = world4.xyz / world4.w;
+            prevClip = omw.projectionMatrix * (omw.prevViewMatrix * vec4(worldPos, 1.0));
+        }
+        vec2 prevUvGl = (prevClip.xy / max(abs(prevClip.w), 1e-5)) * 0.5 + 0.5;
+        vec2 curUvUnjGl = ndcUnjittered * 0.5 + 0.5;
+
+        vec2 mvGl = prevUvGl - curUvUnjGl;
+        vec2 mvDx = (prevClip.w > 0.0) ? vec2(mvGl.x, -mvGl.y) : vec2(0.0);
+        omw_FragColor = vec4(mvDx, 0.0, 1.0);
+    }
+}
+
+fragment up_output {
+    omw_In vec2 omw_TexCoord;
+
+    void main()
+    {
+        const float OPENMW_UPSCALER_OUTPUT_PASS = 1.0;
+        omw_FragColor = omw_GetLastShader(omw_TexCoord);
+    }
+}
+
+technique {
+    description = "NVIDIA DLSS & AMD FSR 3.1 Super Resolution + Frame Generation for OpenMW. Place FIRST in F2 chain (works standalone in SDR, with post-FX packs, or with stock true_hdr.omwfx in HDR10).";
+    version = "1.0";
+    author = "openmw-dlss-fsr";
+    passes = up_meta, up_color, up_depth, up_mvec, up_output;
+}

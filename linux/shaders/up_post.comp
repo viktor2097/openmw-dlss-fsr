@@ -1,0 +1,87 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uUpscaled;
+layout(set = 0, binding = 1) uniform sampler2D uColorIn;
+layout(set = 0, binding = 2) uniform sampler2D uDepthIn;
+layout(set = 0, binding = 3) uniform sampler2D uMvecIn;
+layout(set = 0, binding = 4, rgba16f) writeonly uniform image2D uOut;
+
+layout(push_constant) uniform PostParams {
+    uint  displayW;
+    uint  displayH;
+    uint  renderW;
+    uint  renderH;
+    uint  encodeSrgb;
+    uint  debugView;
+    float scaleU;
+    float scaleV;
+} pc;
+
+vec3 encodeOut(vec3 lin)
+{
+    bvec3 isNan = greaterThan(floatBitsToUint(lin) & uvec3(0x7FFFFFFFu), uvec3(0x7F800000u));
+    vec3 c = mix(clamp(lin, vec3(0.0), vec3(65504.0)), vec3(0.0), isNan);
+    return (pc.encodeSrgb != 0u) ? pow(c, vec3(1.0 / 2.2)) : c;
+}
+
+void main()
+{
+    uvec2 tid = gl_GlobalInvocationID.xy;
+    if (tid.x >= pc.displayW || tid.y >= pc.displayH)
+        return;
+
+    vec2 uvFull = (vec2(tid) + 0.5) / vec2(pc.displayW, pc.displayH);
+    vec2 uvRender = clamp(uvFull, 0.0, 1.0) * vec2(pc.scaleU, pc.scaleV);
+    vec2 maxValidUv = (vec2(pc.renderW, pc.renderH) - 0.5) / vec2(pc.displayW, pc.displayH);
+    uvRender = min(uvRender, maxValidUv);
+
+    if (pc.debugView == 0u)
+    {
+        vec3 up = texelFetch(uUpscaled, ivec2(tid), 0).rgb;
+        imageStore(uOut, ivec2(tid), vec4(encodeOut(up), 1.0));
+        return;
+    }
+
+    if (pc.debugView == 1u)
+    {
+        uint splitX = pc.displayW / 2u;
+        if (tid.x == splitX || tid.x + 1u == splitX)
+        {
+            imageStore(uOut, ivec2(tid), vec4(1.0, 1.0, 1.0, 1.0));
+            return;
+        }
+        vec3 col = (tid.x < splitX)
+            ? textureLod(uColorIn, uvRender, 0.0).rgb
+            : texelFetch(uUpscaled, ivec2(tid), 0).rgb;
+        imageStore(uOut, ivec2(tid), vec4(encodeOut(col), 1.0));
+        return;
+    }
+
+    if (pc.debugView == 2u)
+    {
+        vec3 raw = textureLod(uColorIn, uvRender, 0.0).rgb;
+        imageStore(uOut, ivec2(tid), vec4(encodeOut(raw), 1.0));
+        return;
+    }
+
+    ivec2 rPx = min(ivec2(uvFull * vec2(pc.renderW, pc.renderH)), ivec2(int(pc.renderW) - 1, int(pc.renderH) - 1));
+    if (pc.debugView == 3u)
+    {
+        vec2 mv = texelFetch(uMvecIn, rPx, 0).rg;
+        vec2 px = mv * vec2(pc.renderW, pc.renderH);
+        vec2 v = clamp(px / 12.0, -1.0, 1.0);
+        vec3 c = vec3(0.06, 0.06, 0.08);
+        c += max(v.x, 0.0) * vec3(1.0, 0.15, 0.05);
+        c += max(-v.x, 0.0) * vec3(0.05, 0.85, 1.0);
+        c += max(v.y, 0.0) * vec3(0.10, 1.0, 0.20);
+        c += max(-v.y, 0.0) * vec3(0.95, 0.10, 0.90);
+        imageStore(uOut, ivec2(tid), vec4(clamp(c, 0.0, 1.0), 1.0));
+        return;
+    }
+
+    float d = texelFetch(uDepthIn, rPx, 0).r;
+    vec3 dc = (d <= 1e-6) ? vec3(0.02, 0.12, 0.38) : vec3(pow(clamp(d, 0.0, 1.0), 0.15));
+    imageStore(uOut, ivec2(tid), vec4(dc, 1.0));
+}

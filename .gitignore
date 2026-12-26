@@ -1,0 +1,30 @@
+# Build outputs
+build/
+dist/
+linux/build/
+linux/dist/
+
+# Compiled binaries & proprietary SDK drops (never commit)
+*.addon64
+*.dll
+*.exe
+*.lib
+*.exp
+*.obj
+*.o
+*.pdb
+*.so
+*.so.*
+*.log
+third_party/streamline/bin/
+third_party/fidelityfx/bin/
+
+# IDE / OS junk
+.vs/
+.vscode/
+*.user
+*.suo
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
