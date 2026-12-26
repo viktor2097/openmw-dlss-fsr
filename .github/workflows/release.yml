@@ -36,26 +36,40 @@ jobs:
             if ($hdr[0] -ne 0x4D -or $hdr[1] -ne 0x5A) { throw "Invalid PE header in $dll" }
           }
 
-      - name: Build Windows ReShade add-on
+      - name: Build Windows Standalone (zero ReShade)
+        shell: pwsh
+        run: .\build_standalone.ps1
+
+      - name: Build Windows ReShade add-on (legacy optional)
         shell: pwsh
         run: .\build.ps1
 
-      - name: Stage licenses and package Windows zip
+      - name: Stage licenses and package Windows zips
         shell: pwsh
         run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "dev-$($env:GITHUB_SHA.Substring(0, 7))" }
+
+          Copy-Item -Force "LICENSE" "dist_standalone\LICENSE"
+          Copy-Item -Force "third_party\fidelityfx\LICENSE.txt" "dist_standalone\fidelityfx\LICENSE.txt"
+          $zipMain = "openmw-dlss-fsr-$tag.zip"
+          Compress-Archive -Path "dist_standalone\*" -DestinationPath $zipMain -Force
+
           Copy-Item -Force "LICENSE" "dist\LICENSE"
           Copy-Item -Force "third_party\fidelityfx\LICENSE.txt" "dist\fidelityfx\LICENSE.txt"
-          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "dev-$($env:GITHUB_SHA.Substring(0, 7))" }
-          $zipName = "openmw-dlss-fsr-$tag.zip"
-          Compress-Archive -Path "dist\*" -DestinationPath $zipName -Force
-          "ZIP_NAME=$zipName" | Out-File -FilePath $env:GITHUB_ENV -Append
-          Get-Item $zipName | Format-Table Name, Length
+          $zipReshade = "openmw-dlss-fsr-reshade-$tag.zip"
+          Compress-Archive -Path "dist\*" -DestinationPath $zipReshade -Force
 
-      - name: Upload Windows artifact
+          "ZIP_MAIN=$zipMain" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "ZIP_RESHADE=$zipReshade" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Get-Item $zipMain, $zipReshade | Format-Table Name, Length
+
+      - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
           name: windows-release
-          path: ${{ env.ZIP_NAME }}
+          path: |
+            ${{ env.ZIP_MAIN }}
+            ${{ env.ZIP_RESHADE }}
 
   build-linux:
     runs-on: ubuntu-24.04
@@ -119,16 +133,18 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           cat <<'EOF' > release-notes.md
-          DLSS and FSR upscaling + frame generation for OpenMW 0.49 to 0.52+ on Windows x64 (ReShade 6+ OpenGL-to-D3D12) and Linux x86_64 (ReShade-free LD_PRELOAD OpenGL-to-Vulkan).
+          DLSS and FSR upscaling + frame generation for OpenMW 0.49 to 0.52+ on Windows x64 (Standalone zero-ReShade OpenGL-to-D3D12) and Linux x86_64 (LD_PRELOAD OpenGL-to-Vulkan).
 
-          ### Windows (`openmw-dlss-fsr-__TAG__.zip`)
-          1. Install ReShade 6+ ("Full Add-on Support") to `openmw.exe` and pick OpenGL.
-          2. Extract `openmw_dlss_fsr.addon64` and the `fidelityfx\` folder next to `openmw.exe`.
+          ### Windows Standalone — Recommended (`openmw-dlss-fsr-__TAG__.zip`)
+          No ReShade required (higher CPU performance & faster startup).
+          1. If upgrading from the old ReShade build, remove ReShade's `opengl32.dll` and `openmw_dlss_fsr.addon64` from your OpenMW folder.
+          2. Extract `opengl32.dll` and the `fidelityfx\` folder next to `openmw.exe`.
           3. Copy `shaders\omw_dlss_fsr.omwfx` to `Documents\My Games\OpenMW\data\shaders\`.
           4. NVIDIA users: download the [NVIDIA Streamline SDK](https://github.com/NVIDIA-RTX/Streamline/releases) and copy these DLLs from `bin\x64\` into `<OpenMW>\streamline\`:
              `sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll`, `nvngx_dlss.dll`, `sl.dlss_g.dll`, `nvngx_dlssg.dll`, `sl.reflex.dll`, `sl.pcl.dll`
              *(Optional DLSS 5 Neural Rendering: also place your own `nvngx_dlssnr.dll` in `<OpenMW>\streamline\` and enable **Enable DLSS 5** in F2.)*
           5. In OpenMW Launcher, enable Post-Processing and set Antialiasing to `0`. Press F2 in-game and put `omw_dlss_fsr` first in your shader list.
+          6. *Optional ReShade shaders (e.g. Lilium HDR Analysis):* Install ReShade in **DirectX 10/11/12 (`dxgi.dll`)** mode instead of OpenGL so OpenMW's OpenGL path stays untouched.
 
           ### Linux (`openmw-dlss-fsr-linux-__TAG__.zip`)
           1. Extract the archive and copy `shaders/omw_dlss_fsr.omwfx` to `~/.local/share/openmw/data/shaders/`.

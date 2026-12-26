@@ -1,6 +1,8 @@
 # Build outputs
 build/
 dist/
+build_standalone/
+dist_standalone/
 linux/build/
 linux/dist/
 
@@ -16,6 +18,7 @@ linux/dist/
 *.so
 *.so.*
 *.log
+*.zip
 third_party/streamline/bin/
 third_party/fidelityfx/bin/
 

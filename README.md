@@ -1,7 +1,7 @@
 # OpenMW DLSS & FSR
 
 DLSS and FSR upscaling + frame generation for OpenMW 0.49 to 0.52+.
-Windows uses a ReShade 6+ OpenGL-to-D3D12 addon. Linux uses a standalone `LD_PRELOAD` OpenGL-to-Vulkan library (no ReShade needed).
+No ReShade required on either platform: Windows uses a minimal standalone `opengl32.dll` OpenGL-to-D3D12 bridge, and Linux uses a standalone `LD_PRELOAD` OpenGL-to-Vulkan library.
 
 ## What it supports
 
@@ -10,10 +10,10 @@ Windows uses a ReShade 6+ OpenGL-to-D3D12 addon. Linux uses a standalone `LD_PRE
 - Real engine inputs: lower-res 3D rendering, Halton jitter, texture MIP bias, Reverse-Z depth, motion vectors, camera matrices, dynamic-object reactive mask for FSR 3.1 SR, and separate UI rendering so HUD/menus are not smeared by frame gen
 - Compatible with Rafael's Shader Pack, Enhanced PBR Lighting, and `true_hdr.omwfx`
 
-## Windows install
+## Windows install (Standalone — No ReShade)
 
-1. Install ReShade 6+ ("Full Add-on Support") to `openmw.exe` and pick OpenGL.
-2. Put `openmw_dlss_fsr.addon64` and the `fidelityfx\` folder next to `openmw.exe`.
+1. If upgrading from an older ReShade build, remove ReShade's `opengl32.dll` and `openmw_dlss_fsr.addon64` from your OpenMW folder.
+2. Put `opengl32.dll` and the `fidelityfx\` folder next to `openmw.exe`.
 3. Put `shaders\omw_dlss_fsr.omwfx` in `Documents\My Games\OpenMW\data\shaders\`.
 4. NVIDIA users: download the [NVIDIA Streamline SDK](https://github.com/NVIDIA-RTX/Streamline/releases) and copy these DLLs from `bin\x64\` into `<OpenMW>\streamline\`:
    `sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll`, `nvngx_dlss.dll`, `sl.dlss_g.dll`, `nvngx_dlssg.dll`, `sl.reflex.dll`, `sl.pcl.dll`
@@ -21,7 +21,9 @@ Windows uses a ReShade 6+ OpenGL-to-D3D12 addon. Linux uses a standalone `LD_PRE
 5. In OpenMW Launcher, enable Post-Processing and turn Antialiasing off (`0`).
 6. Press F2 in-game and put `omw_dlss_fsr` first in your shader list.
 
-If you also use `true_hdr.omwfx`: keep `true_hdr` last in the F2 list and remove `openmw_true_hdr.addon64` so the two addons don't conflict (`openmw_dlss_fsr.addon64` handles `true_hdr.omwfx` directly).
+**Using with `true_hdr.omwfx` (Real HDR):** Keep `true_hdr` last in the F2 list. Our standalone `opengl32.dll` handles `true_hdr.omwfx` directly (HDR10 PQ BT.2020 + UI separation) with no extra DLL needed.
+
+**Optional ReShade shaders (e.g. Lilium HDR Analysis):** Install ReShade in **DirectX 10/11/12 (`dxgi.dll`)** mode instead of OpenGL — it hooks our D3D12 swapchain directly with native HDR10 PQ detection and zero OpenGL CPU overhead. *(A legacy OpenGL `.addon64` build is also kept in releases for users who specifically need OpenGL ReShade depth-buffer shaders.)*
 
 ## DLSS 5 Neural Rendering (Optional, Windows / NVIDIA RTX)
 
@@ -43,11 +45,16 @@ See [linux/README.md](linux/README.md).
 
 ## Building
 
-Windows (Visual Studio C++ Build Tools):
+Windows Standalone (Visual Studio C++ Build Tools):
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build_standalone.ps1
+```
+Outputs `dist_standalone\opengl32.dll` and `dist_standalone\shaders\omw_dlss_fsr.omwfx`. For Windows AMD FSR runtime DLLs (`amd_fidelityfx_*_dx12.dll`), grab them from the [AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases) and put them in `<OpenMW>\fidelityfx\`.
+
+Windows Legacy ReShade Add-on:
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
-Outputs `dist\openmw_dlss_fsr.addon64` and `dist\shaders\omw_dlss_fsr.omwfx`. For Windows AMD FSR runtime DLLs (`amd_fidelityfx_*_dx12.dll`), grab them from the [AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases) and put them in `<OpenMW>\fidelityfx\`.
 
 Linux:
 ```bash
@@ -61,6 +68,6 @@ Outputs `linux/dist/libopenmw_dlss_fsr.so` with AMD FSR 3.1.4 SR + FG compiled i
 MIT ([LICENSE](LICENSE)).
 
 Third-party code included:
-- ReShade API headers (`third_party/reshade/`): BSD-3-Clause / MIT
+- ReShade API headers (`third_party/reshade/`, legacy `.addon64` build only): BSD-3-Clause / MIT
 - NVIDIA Streamline public headers (`third_party/streamline/include/`): MIT (no NVIDIA binaries are included)
 - AMD FidelityFX SDK (`third_party/fidelityfx/`, `linux/third_party/fidelityfx-vk/`): MIT
