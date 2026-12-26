@@ -31,7 +31,7 @@ See [linux/README.md](linux/README.md).
 
 - Does not support the `openmw-rtx` fork (RTX Remix uses its own rendering pipeline and built-in DLSS).
 - OpenMW's built-in FPS counter only shows base (pre-FG) FPS. Use PresentMon, NVIDIA Overlay, MangoHud, or your monitor's refresh counter to see generated FPS.
-- OpenMW's framerate limit caps base FPS (e.g. 60 base -> 120 at 2x, 240 at 4x). External limiters (RTSS, MangoHud, Gamescope) cap presented FPS.
+- OpenMW's framerate limit (and RTSS on Windows) caps base FPS before FG (e.g. 60 cap gives 120 at 2x, 240 at 4x). On Windows, use NVIDIA App / Adrenalin VSync (not the game's VSync) to cap final FG output. On Linux, in-game VSync and MangoHud/Gamescope cap final FPS directly.
 
 ## Building
 
