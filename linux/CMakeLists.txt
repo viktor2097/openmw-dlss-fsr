@@ -8,6 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_program(GLSLANG_VALIDATOR glslangValidator REQUIRED)
 find_package(Vulkan REQUIRED)
+find_package(Threads REQUIRED)
 
 set(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/..")
 set(FFX_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/fidelityfx-vk/sdk")
@@ -15,7 +16,7 @@ set(GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 set(FFX_SHADER_DIR "${CMAKE_CURRENT_BINARY_DIR}/ffx_shaders")
 set(DIST_DIR "${CMAKE_CURRENT_SOURCE_DIR}/dist")
 
-file(MAKE_DIRECTORY "${GEN_DIR}" "${FFX_SHADER_DIR}" "${DIST_DIR}/shaders")
+file(MAKE_DIRECTORY "${GEN_DIR}" "${FFX_SHADER_DIR}" "${DIST_DIR}/shaders" "${CMAKE_CURRENT_SOURCE_DIR}/build")
 
 # 1. Compile official AMD FidelityFX SDK v1.1.4 Vulkan GLSL shaders
 set(FFX_SHADERS_STAMP "${FFX_SHADER_DIR}/.ffx_shaders_v114.ok")
@@ -119,6 +120,7 @@ target_compile_options(openmw_dlss_fsr PRIVATE
 )
 target_link_libraries(openmw_dlss_fsr PRIVATE
     Vulkan::Vulkan
+    Threads::Threads
     ${CMAKE_DL_LIBS}
 )
 target_link_options(openmw_dlss_fsr PRIVATE
@@ -129,5 +131,8 @@ target_link_options(openmw_dlss_fsr PRIVATE
 
 # 5. End-to-end integration test binary
 add_executable(test_linux_upscaler tests/test_linux_upscaler.cpp)
+set_target_properties(test_linux_upscaler PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/build"
+)
 target_compile_options(test_linux_upscaler PRIVATE -O2 -Wall -Wextra -Werror)
 target_link_libraries(test_linux_upscaler PRIVATE EGL GL ${CMAKE_DL_LIBS})

@@ -933,8 +933,8 @@ namespace omwlinux
         }
 
         // Check VK_KHR_present_id + VK_NV_low_latency2 for native Reflex on windowed swapchain
-        bool wantLowLatency2 = false;
 #if defined(VK_NV_low_latency2) && defined(VK_KHR_present_id)
+        bool wantLowLatency2 = false;
         if (windowed && hasDevExt(VK_KHR_PRESENT_ID_EXTENSION_NAME) && hasDevExt(VK_NV_LOW_LATENCY_2_EXTENSION_NAME))
             wantLowLatency2 = true;
 #endif
