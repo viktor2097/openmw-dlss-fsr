@@ -4,8 +4,10 @@
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
+#include <atomic>
 #include <cstdint>
 #include <string>
+#include <thread>
 
 namespace omwfg
 {
@@ -19,6 +21,9 @@ namespace omwfg
         void(APIENTRY* glGetTexImage)(GLenum, GLint, GLenum, GLenum, void*) = nullptr;
         void(APIENTRY* glGetTexLevelParameteriv)(GLenum, GLint, GLenum, GLint*) = nullptr;
         void(APIENTRY* glGetIntegerv)(GLenum, GLint*) = nullptr;
+        void(APIENTRY* glGetBooleanv)(GLenum, GLboolean*) = nullptr;
+        void(APIENTRY* glGetFloatv)(GLenum, GLfloat*) = nullptr;
+        void(APIENTRY* glDrawBuffer)(GLenum) = nullptr;
         void(APIENTRY* glViewport)(GLint, GLint, GLsizei, GLsizei) = nullptr;
         void(APIENTRY* glScissor)(GLint, GLint, GLsizei, GLsizei) = nullptr;
         void(APIENTRY* glClearColor)(GLfloat, GLfloat, GLfloat, GLfloat) = nullptr;
@@ -155,7 +160,7 @@ namespace omwfg
         bool EnsureInitialized(
             HWND parentHwnd, int width, int height, const GlProcs& gl,
             const std::wstring& pluginDir, int requestedBackend = 0);
-        void Shutdown(const GlProcs* gl);
+        void Shutdown(const GlProcs* gl, bool fromProcessDetach = false);
 
         // Copies OpenMW's GL textures into the 4 zero-copy shared D3D12 textures (Y-flipped),
         // runs HDR10 composite (Backbuffer + HUDless + UIAlpha), drives DLSS-G or FSR 3.1 FG, and presents!
@@ -171,7 +176,8 @@ namespace omwfg
             float fallbackSdrNits,
             const CameraMeta& cam,
             const FgSettings& fg,
-            bool hdrDisplayActive);
+            bool hdrDisplayActive,
+            bool uiColorKeyBlack = false);
 
         // Super Resolution (DLSS-SR + AMD FSR 3.1.6) running on the exact same D3D12 device & Streamline session!
         UpscalerBackend ResolveUpscalerBackend(UpscalerBackend requested) const;
@@ -191,6 +197,7 @@ namespace omwfg
             float& outJitterY);
 
         void ResetUpscalerHistory() { m_upHasPrevCam = false; m_fsrHistValid = false; }
+        void SetVisible(bool visible);
 
         bool ExecuteUpscale(
             const GlProcs& gl,
@@ -225,7 +232,9 @@ namespace omwfg
     private:
         bool InitStreamline(const std::wstring& pluginDir);
         bool InitFidelityFX(const std::wstring& pluginDir);
-        bool CreateDeviceAndQueue(const GlProcs& gl, bool useStreamline);
+        bool CreateDeviceAndQueue(LUID glLuid, bool haveGlLuid, bool useStreamline);
+        bool InitDeviceBackend(const std::wstring& pluginDir, LUID glLuid, bool haveGlLuid, int requestedBackend);
+        void ShutdownDeviceOnly();
         bool CreateChildWindowAndSwapchain(HWND parentHwnd, int width, int height, bool hdrDisplayActive);
         bool CreatePipelineAndDescriptors();
         bool CreateUpscalerComputePipeline();
@@ -242,6 +251,9 @@ namespace omwfg
         void WaitForGpuIdle();
 
         bool m_initialized = false;
+        enum class AsyncInitState : int { Idle = 0, Running = 1, DeviceReady = 2, Failed = 3 };
+        std::atomic<int> m_asyncInitState{ static_cast<int>(AsyncInitState::Idle) };
+        std::thread m_asyncInitThread;
         int m_requestedBackend = 0;  // 0=Auto, 1=DLSS-G, 2=FSR3
         int m_activeBackend = 0;     // 1=DLSS-G, 2=FSR3
         bool m_slInitialized = false;
@@ -266,6 +278,7 @@ namespace omwfg
 
         HWND m_parentHwnd = nullptr;
         HWND m_childHwnd = nullptr;
+        bool m_childVisible = false;
         int m_width = 0;
         int m_height = 0;
 

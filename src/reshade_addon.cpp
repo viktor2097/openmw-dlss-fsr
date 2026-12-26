@@ -8,6 +8,7 @@
 #include "../shared/omw_shader_patch.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -72,6 +73,7 @@ namespace
         bool uiOverlayActive = false;
         bool hasUiDrawsThisFrame = false;
         bool inInternalCall = false;
+        std::atomic<bool> reshadeOverlayOpen{ false };
 
         uint64_t frameCounter = 0;
         uint64_t upgradedCount = 0;
@@ -160,6 +162,16 @@ namespace
         int fboW = 0;
         int fboH = 0;
 
+        // ReShade runtime & offscreen RGBA16F .fx target (supports Lilium HDR Analysis & user ReShade shaders)
+        reshade::api::effect_runtime* runtime = nullptr;
+        reshade::api::resource reshadeEffectRes = { 0 };
+        reshade::api::resource_view reshadeEffectRtv = { 0 };
+        GLuint reshadeEffectFbo = 0;
+        int reshadeEffectW = 0;
+        int reshadeEffectH = 0;
+        bool ranReshadeTechniqueThisFrame = false;
+        bool reshadeHdrCspApplied = false;
+
         // Live FPS telemetry
         Clock::time_point lastStatsTime = Clock::now();
         uint64_t statsBaseFrames = 0;
@@ -219,6 +231,9 @@ namespace
         loadSys(g.glReadPixels, "glReadPixels");
         loadSys(g.glGetTexLevelParameteriv, "glGetTexLevelParameteriv");
         loadSys(g.glGetIntegerv, "glGetIntegerv");
+        loadSys(g.glGetBooleanv, "glGetBooleanv");
+        loadSys(g.glGetFloatv, "glGetFloatv");
+        loadSys(g.glDrawBuffer, "glDrawBuffer");
         loadSys(g.glViewport, "glViewport");
         loadSys(g.glScissor, "glScissor");
         loadSys(g.glClearColor, "glClearColor");
@@ -910,6 +925,201 @@ namespace
         }
     }
 
+    void DestroyReshadeEffectTarget(reshade::api::device* device)
+    {
+        InternalGuard guard;
+        if (g_state.reshadeEffectFbo && g_state.gl.glDeleteFramebuffers)
+        {
+            g_state.gl.glDeleteFramebuffers(1, &g_state.reshadeEffectFbo);
+            g_state.reshadeEffectFbo = 0;
+        }
+        if (device)
+        {
+            if (g_state.reshadeEffectRtv != 0)
+            {
+                device->destroy_resource_view(g_state.reshadeEffectRtv);
+                g_state.reshadeEffectRtv = { 0 };
+            }
+            if (g_state.reshadeEffectRes != 0)
+            {
+                device->destroy_resource(g_state.reshadeEffectRes);
+                g_state.reshadeEffectRes = { 0 };
+            }
+        }
+        else
+        {
+            g_state.reshadeEffectRtv = { 0 };
+            g_state.reshadeEffectRes = { 0 };
+        }
+        g_state.reshadeEffectW = 0;
+        g_state.reshadeEffectH = 0;
+    }
+
+    bool EnsureReshadeEffectTarget(reshade::api::effect_runtime* runtime, int w, int h)
+    {
+        if (!runtime || w <= 0 || h <= 0 || !g_state.gl.glGenFramebuffers ||
+            !g_state.gl.glGetFramebufferAttachmentParameteriv)
+            return false;
+        if (g_state.reshadeEffectRtv != 0 && g_state.reshadeEffectFbo != 0 &&
+            g_state.reshadeEffectW == w && g_state.reshadeEffectH == h)
+            return true;
+
+        auto* device = runtime->get_device();
+        DestroyReshadeEffectTarget(device);
+
+        InternalGuard guard;
+        reshade::api::resource_desc desc(
+            static_cast<uint32_t>(w), static_cast<uint32_t>(h), 1, 1,
+            reshade::api::format::r16g16b16a16_float, 1,
+            reshade::api::memory_heap::default_,
+            reshade::api::resource_usage::render_target | reshade::api::resource_usage::shader_resource |
+            reshade::api::resource_usage::copy_source | reshade::api::resource_usage::copy_dest);
+
+        if (!device->create_resource(desc, nullptr, reshade::api::resource_usage::render_target, &g_state.reshadeEffectRes))
+        {
+            omwhdr::LogWarn("[ReShade] Failed to create RGBA16F effect target (%dx%d)", w, h);
+            return false;
+        }
+
+        reshade::api::resource_view_desc viewDesc(reshade::api::format::r16g16b16a16_float);
+        if (!device->create_resource_view(g_state.reshadeEffectRes, reshade::api::resource_usage::render_target, viewDesc, &g_state.reshadeEffectRtv))
+        {
+            DestroyReshadeEffectTarget(device);
+            return false;
+        }
+
+        auto& g = g_state.gl;
+        GLint prevDrawFbo = 0;
+        g.glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDrawFbo);
+
+        auto* cmd = runtime->get_command_queue()->get_immediate_command_list();
+        cmd->bind_render_targets_and_depth_stencil(1, &g_state.reshadeEffectRtv);
+        GLint glTexId = 0;
+        g.glGetFramebufferAttachmentParameteriv(
+            GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &glTexId);
+
+        if (glTexId <= 0)
+        {
+            g.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(prevDrawFbo));
+            DestroyReshadeEffectTarget(device);
+            return false;
+        }
+
+        g.glGenFramebuffers(1, &g_state.reshadeEffectFbo);
+        g.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_state.reshadeEffectFbo);
+        g.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, static_cast<GLuint>(glTexId), 0);
+        GLenum status = g.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
+        g.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(prevDrawFbo));
+
+        if (status != GL_FRAMEBUFFER_COMPLETE)
+        {
+            DestroyReshadeEffectTarget(device);
+            return false;
+        }
+
+        g_state.reshadeEffectW = w;
+        g_state.reshadeEffectH = h;
+        omwhdr::LogInfo("[ReShade] Created RGBA16F ReShade .fx effect target (%dx%d, tex=%d)", w, h, glTexId);
+        return true;
+    }
+
+    bool HasEnabledReshadeEffects(reshade::api::effect_runtime* runtime)
+    {
+        if (!runtime || !runtime->get_effects_state())
+            return false;
+        bool anyEnabled = false;
+        runtime->enumerate_techniques(nullptr, [&anyEnabled](reshade::api::effect_runtime* rt, reshade::api::effect_technique tech) {
+            if (!anyEnabled && rt->get_technique_state(tech))
+                anyEnabled = true;
+        });
+        return anyEnabled;
+    }
+
+    void ApplyReshadeHdrColorSpace(reshade::api::effect_runtime* runtime, bool hdrActive)
+    {
+        if (!runtime)
+            return;
+        if (hdrActive)
+        {
+            runtime->set_color_space(reshade::api::color_space::scrgb);
+            runtime->set_preprocessor_definition("MANUAL_OVERRIDE_MODE_ENABLE", "1337");
+            runtime->set_preprocessor_definition("SURFACE_FORMAT_OVERRIDE", "10");
+            runtime->set_preprocessor_definition("SURFACE_CSP_OVERRIDE", "2");
+        }
+        else
+        {
+            runtime->set_color_space(reshade::api::color_space::srgb_nonlinear);
+            runtime->set_preprocessor_definition("MANUAL_OVERRIDE_MODE_ENABLE", nullptr);
+            runtime->set_preprocessor_definition("SURFACE_FORMAT_OVERRIDE", nullptr);
+            runtime->set_preprocessor_definition("SURFACE_CSP_OVERRIDE", nullptr);
+        }
+        g_state.reshadeHdrCspApplied = hdrActive;
+    }
+
+    template <typename F>
+    void WithFullClearState(F&& clear)
+    {
+        InternalGuard guard;
+        auto& g = g_state.gl;
+        const GLboolean scissor = g.glIsEnabled ? g.glIsEnabled(GL_SCISSOR_TEST) : GL_FALSE;
+        GLboolean mask[4]{ GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE };
+        if (g.glGetBooleanv) g.glGetBooleanv(GL_COLOR_WRITEMASK, mask);
+        if (scissor && g.glDisable) g.glDisable(GL_SCISSOR_TEST);
+        if (g.glColorMask) g.glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        clear();
+        if (g.glColorMask) g.glColorMask(mask[0], mask[1], mask[2], mask[3]);
+        if (scissor && g.glEnable) g.glEnable(GL_SCISSOR_TEST);
+    }
+
+    void OnInitEffectRuntime(reshade::api::effect_runtime* runtime)
+    {
+        if (runtime->get_device()->get_api() != reshade::api::device_api::opengl)
+            return;
+        g_state.runtime = runtime;
+        HWND hwnd = static_cast<HWND>(runtime->get_hwnd());
+        const bool hdrDisplay = hwnd && omwfg::D3D12StreamlinePresenter::IsDisplayHdrActive(hwnd);
+        ApplyReshadeHdrColorSpace(runtime, hdrDisplay);
+    }
+
+    void OnDestroyEffectRuntime(reshade::api::effect_runtime* runtime)
+    {
+        if (g_state.runtime == runtime)
+        {
+            DestroyReshadeEffectTarget(runtime->get_device());
+            g_state.runtime = nullptr;
+            g_state.reshadeHdrCspApplied = false;
+        }
+    }
+
+    void OnRenderTechnique(
+        reshade::api::effect_runtime*,
+        reshade::api::effect_technique,
+        reshade::api::command_list*,
+        reshade::api::resource_view rtv,
+        reshade::api::resource_view)
+    {
+        if (rtv == g_state.reshadeEffectRtv && g_state.reshadeEffectRtv != 0)
+            g_state.ranReshadeTechniqueThisFrame = true;
+    }
+
+    void OnReshadeFinishEffects(
+        reshade::api::effect_runtime* runtime,
+        reshade::api::command_list* cmd,
+        reshade::api::resource_view rtv,
+        reshade::api::resource_view)
+    {
+        if (!g_state.glLoaded || !g_state.presenter.IsInitialized() ||
+            !g_state.virtualFboActive || g_state.virtualFboNeedsRender ||
+            rtv == 0 || rtv == g_state.reshadeEffectRtv ||
+            runtime->get_device()->get_api() != reshade::api::device_api::opengl)
+            return;
+
+        WithFullClearState([&] {
+            const float zero[4]{ 0.0f, 0.0f, 0.0f, 0.0f };
+            cmd->clear_render_target_view(rtv, zero);
+        });
+    }
+
     void OnInitSwapchain(reshade::api::swapchain* swapchain, bool /*resize*/)
     {
         if (swapchain->get_device()->get_api() != reshade::api::device_api::opengl) return;
@@ -929,8 +1139,10 @@ namespace
         g_state.sceneColorTextures.clear();
         omwhdr::fullscreen_guard::Update(hwnd, g_state.userHdrEnabled);
         g_state.displayHdrActive = omwfg::D3D12StreamlinePresenter::IsDisplayHdrActive(hwnd);
-        if (g_state.width >= 160 && g_state.height >= 120)
+        if (g_state.presenter.IsInitialized() && g_state.width >= 160 && g_state.height >= 120)
             g_state.virtualFboActive = EnsureVirtualFbos(g_state.width, g_state.height);
+        else
+            g_state.virtualFboActive = false;
     }
 
     void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize)
@@ -940,8 +1152,11 @@ namespace
         g_state.sceneColorTextures.clear();
         if (!resize)
         {
+            DestroyReshadeEffectTarget(swapchain->get_device());
             g_state.presenter.Shutdown(g_state.glLoaded ? &g_state.gl : nullptr);
             DestroyVirtualFbos();
+            g_state.virtualFboActive = false;
+            g_state.logicalBackbufferBound = false;
             omwhdr::fullscreen_guard::Shutdown();
         }
     }
@@ -1470,7 +1685,7 @@ namespace
         }
 
         // 2. Stock unmodified true_hdr.omwfx output pass (HDR10 + SDR thumbnail/screenshot copy!)
-        if (g_state.virtualFboActive && !g_state.uiOverlayActive && g_state.trueHdrPipelines.count(p))
+        if (!g_state.uiOverlayActive && g_state.trueHdrPipelines.count(p))
         {
             const GLuint glProg = static_cast<GLuint>(p & 0xFFFFFFFFu);
             if (auto it = g_state.trueHdrEmissiveToggleLoc.find(p); it != g_state.trueHdrEmissiveToggleLoc.end() && g_state.gl.glGetUniformiv)
@@ -1479,13 +1694,17 @@ namespace
                 g_state.gl.glGetUniformiv(glProg, it->second, &toggleVal);
                 g_state.emissiveBoostEnabled = (toggleVal != 0);
             }
+            const bool wantTrueHdr = g_state.virtualFboActive && g_state.displayHdrActive;
             if (auto sdrIt = g_state.trueHdrSdrOutputLoc.find(p); sdrIt != g_state.trueHdrSdrOutputLoc.end() && g_state.gl.glUniform1f)
             {
                 GLint curProg = 0;
                 g_state.gl.glGetIntegerv(GL_CURRENT_PROGRAM, &curProg);
                 if (static_cast<GLuint>(curProg) == glProg)
-                    g_state.gl.glUniform1f(sdrIt->second, g_state.displayHdrActive ? 0.0f : 1.0f);
+                    g_state.gl.glUniform1f(sdrIt->second, wantTrueHdr ? 0.0f : 1.0f);
             }
+
+            if (!g_state.virtualFboActive)
+                return false;
 
             g_state.sawTrueHdrThisFrame = true;
             if (g_state.logicalBackbufferBound && isNonIndexed && instanceCount <= 1 && g_state.gl.glDrawArrays)
@@ -1546,18 +1765,85 @@ namespace
         return HandleDrawCommon(false, 0, 1, 0);
     }
 
+    bool OnOpenOverlay(reshade::api::effect_runtime*, bool open, reshade::api::input_source)
+    {
+        g_state.reshadeOverlayOpen.store(open, std::memory_order_relaxed);
+        return false;
+    }
+
     void OnPresent(
         reshade::api::command_queue* queue,
-        reshade::api::swapchain* swapchain,
+        reshade::api::swapchain*,
         const reshade::api::rect*, const reshade::api::rect*, uint32_t, const reshade::api::rect*)
     {
         if (queue->get_device()->get_api() != reshade::api::device_api::opengl) return;
         EnsureGlProcsLoaded();
         RestoreAppViewportIfScaled();
+
+        if (!g_state.presenter.IsInitialized() || !g_state.virtualFboActive || g_state.virtualFboNeedsRender)
+            return;
+
+        // 1. Run any enabled ReShade .fx effects (including Lilium HDR Analysis) directly on our
+        // 16-bit float hdrSceneFbo so they stay visible in HDR10/SDR even after closing Home.
+        // Zero overhead when no ReShade .fx techniques are enabled.
+        if (g_state.runtime && g_state.hdrSceneFbo != 0 && g_state.fboW > 0 && g_state.fboH > 0 &&
+            HasEnabledReshadeEffects(g_state.runtime) &&
+            EnsureReshadeEffectTarget(g_state.runtime, g_state.fboW, g_state.fboH))
+        {
+            InternalGuard guard;
+            auto& g = g_state.gl;
+            GLint prevRead = 0, prevDraw = 0;
+            g.glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevRead);
+            g.glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDraw);
+            const GLboolean scissor = g.glIsEnabled ? g.glIsEnabled(GL_SCISSOR_TEST) : GL_FALSE;
+            if (scissor && g.glDisable) g.glDisable(GL_SCISSOR_TEST);
+
+            // Flip Y between OpenGL's bottom-up hdrSceneFbo and ReShade's top-down FX space.
+            g.glBindFramebuffer(GL_READ_FRAMEBUFFER, g_state.hdrSceneFbo);
+            g.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_state.reshadeEffectFbo);
+            g.glBlitFramebuffer(0, 0, g_state.fboW, g_state.fboH, 0, g_state.fboH, g_state.fboW, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+
+            g_state.ranReshadeTechniqueThisFrame = false;
+            auto* cmd = g_state.runtime->get_command_queue()->get_immediate_command_list();
+            g_state.runtime->render_effects(cmd, g_state.reshadeEffectRtv, g_state.reshadeEffectRtv);
+
+            if (g_state.ranReshadeTechniqueThisFrame)
+            {
+                g.glBindFramebuffer(GL_READ_FRAMEBUFFER, g_state.reshadeEffectFbo);
+                g.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_state.hdrSceneFbo);
+                g.glBlitFramebuffer(0, 0, g_state.fboW, g_state.fboH, 0, g_state.fboH, g_state.fboW, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            }
+
+            if (scissor && g.glEnable) g.glEnable(GL_SCISSOR_TEST);
+            g.glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevRead));
+            g.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(prevDraw));
+        }
+
+        // 2. Clear physical FBO 0 before ReShade copies it for its Home overlay.
+        WithFullClearState([] {
+            auto& g = g_state.gl;
+            GLint prevFbo = 0;
+            GLfloat prevClear[4]{};
+            g.glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevFbo);
+            if (g.glGetFloatv) g.glGetFloatv(GL_COLOR_CLEAR_VALUE, prevClear);
+            g.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+            if (g.glDrawBuffer) g.glDrawBuffer(GL_BACK);
+            g.glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+            g.glClear(GL_COLOR_BUFFER_BIT);
+            g.glClearColor(prevClear[0], prevClear[1], prevClear[2], prevClear[3]);
+            g.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+        });
+    }
+
+    void OnReshadePresent(reshade::api::effect_runtime* runtime)
+    {
+        if (runtime->get_device()->get_api() != reshade::api::device_api::opengl) return;
+        EnsureGlProcsLoaded();
+        RestoreAppViewportIfScaled();
         ++g_state.frameCounter;
 
-        HWND hwnd = static_cast<HWND>(swapchain->get_hwnd());
-        auto desc = queue->get_device()->get_resource_desc(swapchain->get_back_buffer(0));
+        HWND hwnd = static_cast<HWND>(runtime->get_hwnd());
+        auto desc = runtime->get_device()->get_resource_desc(runtime->get_back_buffer(0));
         const int w = static_cast<int>(desc.texture.width);
         const int h = static_cast<int>(desc.texture.height);
         g_state.hwnd = hwnd;
@@ -1568,67 +1854,102 @@ namespace
         if (g_state.frameCounter % 60 == 1)
             g_state.displayHdrActive = omwfg::D3D12StreamlinePresenter::IsDisplayHdrActive(hwnd);
 
-        if (w >= 160 && h >= 120 && EnsureVirtualFbos(w, h) && !g_state.virtualFboNeedsRender)
+        const bool useReshadeOverlay = g_state.reshadeOverlayOpen.load(std::memory_order_relaxed);
+        const bool hdrOutput = g_state.sawTrueHdrThisFrame && g_state.displayHdrActive;
+
+        // Keep ReShade / Lilium HDR color-space metadata synced with display HDR state so
+        // Lilium doesn't fail/recompile on the 2D main menu before true_hdr.omwfx runs.
+        if (g_state.displayHdrActive != g_state.reshadeHdrCspApplied)
+            ApplyReshadeHdrColorSpace(runtime, g_state.displayHdrActive);
+
+        // If omw_dlss_fsr was removed from F2 (or we're on the intro/main menu), invalidate stale FG inputs & debug views.
+        omwfg::CameraMeta cam = g_state.upMetaRanThisFrame ? g_state.lastCam : omwfg::CameraMeta{};
+        if (!g_state.upMetaRanThisFrame)
         {
-            // If omw_dlss_fsr was removed from F2 (or we're on the main menu), invalidate stale FG inputs & debug views!
-            omwfg::CameraMeta cam = g_state.upMetaRanThisFrame ? g_state.lastCam : omwfg::CameraMeta{};
-            if (!g_state.upMetaRanThisFrame)
+            cam.fg.backend = g_state.lastCam.fg.backend;
+            cam.fg.mode = 0;
+            cam.fg.debugView = 0;
+        }
+        if (useReshadeOverlay)
+            cam.fg.mode = 0;
+        const GLuint fgDepthTex = g_state.upMetaRanThisFrame ? g_state.upDepthTex : 0;
+        const GLuint fgMvecTex  = g_state.upMetaRanThisFrame ? g_state.upMvecTex  : 0;
+        const int desiredBackend = cam.fg.backend;
+
+        // Kick off / poll non-blocking D3D12 + Streamline initialization from frame 1 while OpenMW
+        // renders the intro video natively into physical FBO 0 (zero freeze, zero black screen).
+        bool presenterReady = false;
+        if (w >= 160 && h >= 120)
+            presenterReady = g_state.presenter.EnsureInitialized(hwnd, w, h, g_state.gl, g_state.addonDir, desiredBackend);
+
+        if (presenterReady && g_state.virtualFboActive && EnsureVirtualFbos(w, h) && !g_state.virtualFboNeedsRender)
+        {
+            // When ReShade's Home overlay is open, capture it from FBO 0 into uiOverlayFbo so we
+            // composite it directly over our live HDR10/SDR D3D12 output without ever leaving HDR.
+            if (useReshadeOverlay && g_state.uiOverlayFbo && g_state.gl.glBlitFramebuffer)
             {
-                cam.fg.backend = g_state.lastCam.fg.backend;
-                cam.fg.mode = 0;
-                cam.fg.debugView = 0;
+                InternalGuard guard;
+                auto& g = g_state.gl;
+                GLint prevRead = 0, prevDraw = 0;
+                g.glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevRead);
+                g.glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDraw);
+                const GLboolean scissor = g.glIsEnabled ? g.glIsEnabled(GL_SCISSOR_TEST) : GL_FALSE;
+                if (scissor && g.glDisable) g.glDisable(GL_SCISSOR_TEST);
+                g.glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+                g.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_state.uiOverlayFbo);
+                g.glBlitFramebuffer(0, 0, w, h, 0, 0, g_state.fboW, g_state.fboH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                if (scissor && g.glEnable) g.glEnable(GL_SCISSOR_TEST);
+                g.glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevRead));
+                g.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(prevDraw));
             }
-            const GLuint fgDepthTex = g_state.upMetaRanThisFrame ? g_state.upDepthTex : 0;
-            const GLuint fgMvecTex  = g_state.upMetaRanThisFrame ? g_state.upMvecTex  : 0;
-            const int desiredBackend = cam.fg.backend;
-            const bool hdrOutput = g_state.sawTrueHdrThisFrame && g_state.displayHdrActive;
 
-            if (g_state.presenter.EnsureInitialized(hwnd, w, h, g_state.gl, g_state.addonDir, desiredBackend))
+            const bool presented = g_state.presenter.PresentFrame(
+                g_state.gl,
+                g_state.hdrSceneTex,
+                g_state.uiOverlayTex,
+                fgDepthTex,
+                fgMvecTex,
+                useReshadeOverlay ? true : g_state.hasUiDrawsThisFrame,
+                hdrOutput,
+                200.0f,
+                200.0f,
+                cam,
+                cam.fg,
+                hdrOutput,
+                useReshadeOverlay);
+
+            if (presented)
             {
-                const bool presented = g_state.presenter.PresentFrame(
-                    g_state.gl,
-                    g_state.hdrSceneTex,
-                    g_state.uiOverlayTex,
-                    fgDepthTex,
-                    fgMvecTex,
-                    g_state.hasUiDrawsThisFrame,
-                    hdrOutput,
-                    200.0f,
-                    200.0f,
-                    cam,
-                    cam.fg,
-                    hdrOutput);
+                // Reveal the hidden child HWND only AFTER a valid D3D12 frame has been presented!
+                g_state.presenter.SetVisible(true);
 
-                if (presented)
+                ++g_state.statsBaseFrames;
+                auto now = Clock::now();
+                double sec = std::chrono::duration<double>(now - g_state.lastStatsTime).count();
+                if (sec >= 2.0)
                 {
-                    ++g_state.statsBaseFrames;
-                    auto now = Clock::now();
-                    double sec = std::chrono::duration<double>(now - g_state.lastStatsTime).count();
-                    if (sec >= 2.0)
-                    {
-                        double baseFps = static_cast<double>(g_state.statsBaseFrames) / sec;
-                        uint32_t presCount = g_state.presenter.LastPresentedCount();
-                        omwhdr::LogInfo("[DLSS/FSR] base=%.1f FPS | FG=%s (mode=%d mult=%dx batch=%ux) | SR=%s (%dx%d->%dx%d, up=%llu/%llu) | mode=%s ui=%d",
-                            baseFps,
-                            g_state.presenter.ActiveBackendName(),
-                            cam.fg.mode, cam.fg.multiplier, presCount,
-                            g_state.upscalerActiveThisFrame ? g_state.presenter.ActiveUpscalerName() : "Off",
-                            g_state.renderW, g_state.renderH, w, h,
-                            static_cast<unsigned long long>(g_state.statsUpscaled),
-                            static_cast<unsigned long long>(g_state.statsBaseFrames),
-                            hdrOutput ? "HDR10" : "SDR",
-                            g_state.hasUiDrawsThisFrame ? 1 : 0);
-                        g_state.lastStatsTime = now;
-                        g_state.statsBaseFrames = 0;
-                        g_state.statsUpscaled = 0;
-                    }
+                    double baseFps = static_cast<double>(g_state.statsBaseFrames) / sec;
+                    uint32_t presCount = g_state.presenter.LastPresentedCount();
+                    omwhdr::LogInfo("[DLSS/FSR] base=%.1f FPS | FG=%s (mode=%d mult=%dx batch=%ux) | SR=%s (%dx%d->%dx%d, up=%llu/%llu) | mode=%s ui=%d",
+                        baseFps,
+                        g_state.presenter.ActiveBackendName(),
+                        cam.fg.mode, cam.fg.multiplier, presCount,
+                        g_state.upscalerActiveThisFrame ? g_state.presenter.ActiveUpscalerName() : "Off",
+                        g_state.renderW, g_state.renderH, w, h,
+                        static_cast<unsigned long long>(g_state.statsUpscaled),
+                        static_cast<unsigned long long>(g_state.statsBaseFrames),
+                        hdrOutput ? "HDR10" : "SDR",
+                        g_state.hasUiDrawsThisFrame ? 1 : 0);
+                    g_state.lastStatsTime = now;
+                    g_state.statsBaseFrames = 0;
+                    g_state.statsUpscaled = 0;
                 }
             }
         }
 
         // Copy clean tone-mapped SDR frame to FBO 0 so OpenMW save thumbnails, F12 screenshots,
         // and OBS/Discord window capture work cleanly (never black)!
-        if (g_state.virtualFboActive && !g_state.virtualFboNeedsRender && g_state.gl.glBlitFramebuffer)
+        if (presenterReady && !useReshadeOverlay && g_state.virtualFboActive && !g_state.virtualFboNeedsRender && g_state.gl.glBlitFramebuffer)
         {
             InternalGuard guard;
             auto& g = g_state.gl;
@@ -1654,14 +1975,21 @@ namespace
         g_state.fboCache.clear();
         g_state.sceneColorTextures.clear();
 
-        g_state.virtualFboActive = (g_state.hdrSceneFbo != 0);
-        g_state.virtualFboNeedsRender = false;
-        ClearUiOverlay();
-        if (g_state.virtualFboActive)
+        // Only divert FBO 0 into virtual HDR/UI FBOs once the D3D12 presenter is ready!
+        if (presenterReady && w >= 160 && h >= 120 && EnsureVirtualFbos(w, h))
         {
+            g_state.virtualFboActive = true;
+            g_state.virtualFboNeedsRender = false;
+            ClearUiOverlay();
             InternalGuard guard;
             g_state.gl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_state.hdrSceneFbo);
             g_state.logicalBackbufferBound = true;
+        }
+        else
+        {
+            g_state.virtualFboActive = false;
+            g_state.virtualFboNeedsRender = false;
+            g_state.logicalBackbufferBound = false;
         }
 
         PrepareNextUpscalerFrame();
@@ -1689,6 +2017,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID)
         if (!reshade::register_addon(hModule))
             return FALSE;
 
+        reshade::register_event<reshade::addon_event::init_effect_runtime>(OnInitEffectRuntime);
+        reshade::register_event<reshade::addon_event::destroy_effect_runtime>(OnDestroyEffectRuntime);
         reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
         reshade::register_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
         reshade::register_event<reshade::addon_event::create_resource>(OnCreateResource);
@@ -1701,12 +2031,16 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID)
         reshade::register_event<reshade::addon_event::draw>(OnDraw);
         reshade::register_event<reshade::addon_event::draw_indexed>(OnDrawIndexed);
         reshade::register_event<reshade::addon_event::present>(OnPresent);
+        reshade::register_event<reshade::addon_event::reshade_render_technique>(OnRenderTechnique);
+        reshade::register_event<reshade::addon_event::reshade_finish_effects>(OnReshadeFinishEffects);
+        reshade::register_event<reshade::addon_event::reshade_open_overlay>(OnOpenOverlay);
+        reshade::register_event<reshade::addon_event::reshade_present>(OnReshadePresent);
     }
     else if (fdwReason == DLL_PROCESS_DETACH)
     {
         if (IsOpenMwProcess())
         {
-            g_state.presenter.Shutdown(nullptr);
+            g_state.presenter.Shutdown(nullptr, true);
             omwhdr::fullscreen_guard::Shutdown();
             reshade::unregister_addon(hModule);
             omwhdr::ShutdownLogging();

@@ -150,7 +150,7 @@ namespace omwfg
             std::atomic<int> height{ 0 };
             std::atomic<HWND> created{ nullptr };
             std::atomic<bool> hookArmed{ false };
-            HHOOK hook = nullptr;
+            std::atomic<HHOOK> hook{ nullptr };
         };
 
         AsyncChildState g_asyncChild;
@@ -164,11 +164,13 @@ namespace omwfg
             wc.lpszClassName = kChildClassName;
             RegisterClassExW(&wc);
 
+            // Create hidden (no WS_VISIBLE) so the child overlay never flashes black before
+            // the first valid D3D12 frame is presented into its swapchain.
             return CreateWindowExW(
                 WS_EX_TRANSPARENT | WS_EX_NOPARENTNOTIFY | WS_EX_NOACTIVATE,
                 kChildClassName,
                 L"",
-                WS_CHILD | WS_VISIBLE | WS_DISABLED | WS_CLIPSIBLINGS,
+                WS_CHILD | WS_DISABLED | WS_CLIPSIBLINGS,
                 0, 0, width, height,
                 parent,
                 nullptr,
@@ -176,15 +178,32 @@ namespace omwfg
                 nullptr);
         }
 
+        void CancelAsyncChildAcquire()
+        {
+            g_asyncChild.hookArmed.store(false, std::memory_order_release);
+            if (HHOOK h = g_asyncChild.hook.exchange(nullptr, std::memory_order_acq_rel))
+                UnhookWindowsHookEx(h);
+            if (HWND orphan = g_asyncChild.created.exchange(nullptr, std::memory_order_acq_rel))
+            {
+                if (IsWindow(orphan))
+                {
+                    if (GetWindowThreadProcessId(orphan, nullptr) == GetCurrentThreadId())
+                        DestroyWindow(orphan);
+                    else
+                        PostMessageW(orphan, WM_CLOSE, 0, 0);
+                }
+            }
+            g_asyncChild.parent.store(nullptr, std::memory_order_release);
+        }
+
         LRESULT CALLBACK ChildCreateGetMsgHook(int code, WPARAM wp, LPARAM lp)
         {
-            HHOOK h = g_asyncChild.hook;
-            if (code >= 0 && g_asyncChild.hookArmed.exchange(false))
+            if (code >= 0 && g_asyncChild.hookArmed.exchange(false, std::memory_order_acq_rel))
             {
-                HWND p = g_asyncChild.parent.load();
-                int w = g_asyncChild.width.load();
-                int hgt = g_asyncChild.height.load();
-                if (p)
+                HWND p = g_asyncChild.parent.load(std::memory_order_acquire);
+                int w = g_asyncChild.width.load(std::memory_order_acquire);
+                int hgt = g_asyncChild.height.load(std::memory_order_acquire);
+                if (p && IsWindow(p))
                 {
                     RECT rc{};
                     if (GetClientRect(p, &rc) && (rc.right - rc.left) > 0 && (rc.bottom - rc.top) > 0)
@@ -195,38 +214,42 @@ namespace omwfg
                     if (w > 0 && hgt > 0)
                     {
                         HWND c = CreateChildOverlayDirect(p, w, hgt);
-                        g_asyncChild.created.store(c);
+                        g_asyncChild.created.store(c, std::memory_order_release);
                     }
                 }
             }
-            return CallNextHookEx(h, code, wp, lp);
+            return CallNextHookEx(nullptr, code, wp, lp);
         }
 
-        // Non-blocking: creates child HWND strictly on parent's own UI thread (zero deadlock, zero cross-thread input lag).
+        // Non-blocking: creates hidden child HWND strictly on parent's own UI thread (zero deadlock, zero cross-thread input lag).
         HWND AcquireChildOnParentThread(HWND parent, int width, int height)
         {
             DWORD parentTid = GetWindowThreadProcessId(parent, nullptr);
             if (parentTid == 0 || parentTid == GetCurrentThreadId())
                 return CreateChildOverlayDirect(parent, width, height);
 
-            HWND ready = g_asyncChild.created.exchange(nullptr);
+            HWND existingParent = g_asyncChild.parent.load(std::memory_order_acquire);
+            if (existingParent && existingParent != parent)
+                CancelAsyncChildAcquire();
+
+            HWND ready = g_asyncChild.created.exchange(nullptr, std::memory_order_acq_rel);
             if (ready)
             {
-                if (g_asyncChild.hook)
-                {
-                    UnhookWindowsHookEx(g_asyncChild.hook);
-                    g_asyncChild.hook = nullptr;
-                }
-                return ready;
+                if (HHOOK h = g_asyncChild.hook.exchange(nullptr, std::memory_order_acq_rel))
+                    UnhookWindowsHookEx(h);
+                g_asyncChild.parent.store(nullptr, std::memory_order_release);
+                if (IsWindow(ready))
+                    return ready;
             }
 
-            if (!g_asyncChild.hook)
+            if (!g_asyncChild.hook.load(std::memory_order_acquire))
             {
-                g_asyncChild.parent.store(parent);
-                g_asyncChild.width.store(width);
-                g_asyncChild.height.store(height);
-                g_asyncChild.hookArmed.store(true);
-                g_asyncChild.hook = SetWindowsHookExW(WH_GETMESSAGE, ChildCreateGetMsgHook, nullptr, parentTid);
+                g_asyncChild.parent.store(parent, std::memory_order_release);
+                g_asyncChild.width.store(width, std::memory_order_release);
+                g_asyncChild.height.store(height, std::memory_order_release);
+                g_asyncChild.hookArmed.store(true, std::memory_order_release);
+                HHOOK h = SetWindowsHookExW(WH_GETMESSAGE, ChildCreateGetMsgHook, nullptr, parentTid);
+                g_asyncChild.hook.store(h, std::memory_order_release);
                 PostMessageW(parent, WM_NULL, 0, 0);
             }
             else
@@ -327,9 +350,10 @@ PSOut PSMain(VSOut i)
 {
     PSOut o;
     float4 s = gScene.SampleLevel(gSamp, i.uv, 0);
-    bool isHdrScene = (flags & 1u) != 0u;
-    bool hasUi      = (flags & 2u) != 0u;
-    bool hdr10Out   = (flags & 4u) != 0u;
+    bool isHdrScene      = (flags & 1u) != 0u;
+    bool hasUi           = (flags & 2u) != 0u;
+    bool hdr10Out        = (flags & 4u) != 0u;
+    bool uiColorKeyBlack = (flags & 8u) != 0u;
 
     // Stock true_hdr.omwfx encodes UI paper-white nits (magnitude) and gamma22 vs sRGB decode (sign)
     // right in gScene.a! Respect it automatically so stock true_hdr.omwfx needs zero edits.
@@ -350,6 +374,12 @@ PSOut PSMain(VSOut i)
         if (hasUi)
         {
             float4 u = gUi.SampleLevel(gSamp, i.uv, 0);
+            if (uiColorKeyBlack)
+            {
+                float m = max(u.r, max(u.g, u.b));
+                float a = smoothstep(0.002, 0.012, m);
+                u = float4(saturate(u.rgb) * a, a);
+            }
             alphaOut = saturate(u.a);
             finalSdr = sceneSdr * (1.0 - alphaOut) + saturate(u.rgb);
         }
@@ -368,6 +398,12 @@ PSOut PSMain(VSOut i)
     if (hasUi)
     {
         float4 u = gUi.SampleLevel(gSamp, i.uv, 0);
+        if (uiColorKeyBlack)
+        {
+            float m = max(u.r, max(u.g, u.b));
+            float a = smoothstep(0.002, 0.012, m);
+            u = float4(saturate(u.rgb) * a, a);
+        }
         alphaOut = saturate(u.a);
         if (alphaOut > 1e-4)
         {
@@ -917,7 +953,7 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
         return true;
     }
 
-    bool D3D12StreamlinePresenter::CreateDeviceAndQueue(const GlProcs& gl, bool useStreamline)
+    bool D3D12StreamlinePresenter::CreateDeviceAndQueue(LUID glLuid, bool haveGlLuid, bool useStreamline)
     {
         if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&m_nativeFactory))))
         {
@@ -932,15 +968,6 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
             BOOL tear = FALSE;
             if (SUCCEEDED(f5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tear, sizeof(tear))))
                 m_allowTearing = (tear == TRUE);
-        }
-
-        // Query OpenGL device LUID so D3D12 picks the exact same GPU for zero-copy sharing
-        LUID glLuid{};
-        bool haveGlLuid = false;
-        if (gl.glGetUnsignedBytevEXT)
-        {
-            gl.glGetUnsignedBytevEXT(GL_DEVICE_LUID_EXT, reinterpret_cast<GLubyte*>(&glLuid));
-            haveGlLuid = (glLuid.LowPart != 0 || glLuid.HighPart != 0);
         }
 
         Microsoft::WRL::ComPtr<IDXGIAdapter1> chosenAdapter;
@@ -1881,6 +1908,117 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
         }
     }
 
+    void D3D12StreamlinePresenter::ShutdownDeviceOnly()
+    {
+        WaitForGpuIdle();
+        m_upPostPso.Reset();
+        m_upPostRootSig.Reset();
+        m_upPostHeap.Reset();
+        m_pso.Reset();
+        m_rootSig.Reset();
+        m_rtvHeap.Reset();
+        m_srvHeap.Reset();
+        m_cmdList.Reset();
+        m_upCmdList.Reset();
+        for (uint32_t i = 0; i < kBufferCount; ++i)
+            m_cmdAllocators[i].Reset();
+        for (uint32_t i = 0; i < kUpRingSize; ++i)
+            m_upCmdAllocators[i].Reset();
+        m_cmdQueue.Reset();
+        m_fence.Reset();
+        if (m_fenceEvent) { CloseHandle(m_fenceEvent); m_fenceEvent = nullptr; }
+
+        if (m_slInitialized && g_sl.shutdown)
+        {
+            g_sl.shutdown();
+            m_slInitialized = false;
+        }
+        m_proxyDevice = nullptr;
+        m_proxyFactory = nullptr;
+        m_nativeDevice.Reset();
+        m_nativeFactory.Reset();
+
+        if (m_slModule)
+        {
+            FreeLibrary(m_slModule);
+            m_slModule = nullptr;
+        }
+        g_sl = {};
+        if (m_ffxModule)
+        {
+            FreeLibrary(m_ffxModule);
+            m_ffxModule = nullptr;
+        }
+        g_ffx = {};
+
+        m_fsr3Initialized = false;
+        m_activeBackend = 0;
+        m_dlssGSupported = false;
+        m_dlssSrSupported = false;
+        m_fsrSrSupported = false;
+        m_reflexSupported = false;
+        m_dynamicMfgSupported = false;
+    }
+
+    bool D3D12StreamlinePresenter::InitDeviceBackend(
+        const std::wstring& pluginDir, LUID glLuid, bool haveGlLuid, int requestedBackend)
+    {
+        auto tryBackend = [&](int backend) -> bool {
+            m_activeBackend = backend;
+            if (backend == 1)
+            {
+                if (!InitStreamline(pluginDir))
+                    return false;
+                InitFidelityFX(pluginDir);
+                if (!CreateDeviceAndQueue(glLuid, haveGlLuid, true))
+                    return false;
+                if (!m_dlssGSupported)
+                {
+                    omwhdr::LogWarn("[FG] NVIDIA DLSS-G unsupported on this GPU/OS; falling back to AMD FSR 3.1 FG");
+                    return false;
+                }
+            }
+            else if (backend == 2)
+            {
+                if (!InitFidelityFX(pluginDir))
+                    return false;
+                InitStreamline(pluginDir);
+                if (!CreateDeviceAndQueue(glLuid, haveGlLuid, false))
+                    return false;
+            }
+            else
+            {
+                InitStreamline(pluginDir);
+                InitFidelityFX(pluginDir);
+                if (!CreateDeviceAndQueue(glLuid, haveGlLuid, false))
+                    return false;
+            }
+
+            if (!CreatePipelineAndDescriptors())
+                return false;
+            if (!CreateUpscalerComputePipeline())
+                return false;
+            return true;
+        };
+
+        int order[3] = { 1, 2, 0 };
+        if (requestedBackend == 2)
+        {
+            order[0] = 2;
+            order[1] = 1;
+            order[2] = 0;
+        }
+        for (int idx = 0; idx < 3; ++idx)
+        {
+            if (idx > 0)
+                ShutdownDeviceOnly();
+            if (tryBackend(order[idx]))
+                return true;
+        }
+        ShutdownDeviceOnly();
+        return false;
+    }
+
     bool D3D12StreamlinePresenter::EnsureInitialized(
         HWND parentHwnd, int width, int height, const GlProcs& gl, const std::wstring& pluginDir, int requestedBackend)
     {
@@ -1892,23 +2030,78 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
             m_requestedBackend == clampedReq)
             return true;
 
-        if (m_initialized)
+        const bool wasInitialized = m_initialized;
+        if (wasInitialized)
         {
             omwhdr::LogInfo("[FG] Reinitializing D3D12 presenter (size=%dx%d, backend %d -> %d)",
                 width, height, m_requestedBackend, clampedReq);
             Shutdown(&gl);
         }
 
-        // Acquire child HWND on parent's UI thread before initializing Streamline/FSR3.
+        // Initial startup: run heavy Streamline/NGX/D3D12 device init (~3s) on a background
+        // worker thread so OpenMW's intro video never freezes on launch.
+        if (!wasInitialized)
+        {
+            const auto st = static_cast<AsyncInitState>(m_asyncInitState.load(std::memory_order_acquire));
+            if (st == AsyncInitState::Idle)
+            {
+                LUID glLuid{};
+                bool haveGlLuid = false;
+                if (gl.glGetUnsignedBytevEXT)
+                {
+                    gl.glGetUnsignedBytevEXT(GL_DEVICE_LUID_EXT, reinterpret_cast<GLubyte*>(&glLuid));
+                    haveGlLuid = (glLuid.LowPart != 0 || glLuid.HighPart != 0);
+                }
+                m_requestedBackend = clampedReq;
+                m_asyncInitState.store(static_cast<int>(AsyncInitState::Running), std::memory_order_release);
+                std::wstring dirCopy = pluginDir;
+                m_asyncInitThread = std::thread([this, dirCopy = std::move(dirCopy), glLuid, haveGlLuid, clampedReq]() {
+                    const bool ok = InitDeviceBackend(dirCopy, glLuid, haveGlLuid, clampedReq);
+                    m_asyncInitState.store(
+                        static_cast<int>(ok ? AsyncInitState::DeviceReady : AsyncInitState::Failed),
+                        std::memory_order_release);
+                });
+                return false;
+            }
+            if (st == AsyncInitState::Running)
+                return false;
+            if (m_asyncInitThread.joinable())
+                m_asyncInitThread.join();
+            if (st == AsyncInitState::Failed)
+                return false;
+            // st == AsyncInitState::DeviceReady: keep state as DeviceReady until Phase 2 completes
+            // so waiting 1-2 frames for AcquireChildOnParentThread never tears down or restarts device init.
+        }
+        else
+        {
+            LUID glLuid{};
+            bool haveGlLuid = false;
+            if (gl.glGetUnsignedBytevEXT)
+            {
+                gl.glGetUnsignedBytevEXT(GL_DEVICE_LUID_EXT, reinterpret_cast<GLubyte*>(&glLuid));
+                haveGlLuid = (glLuid.LowPart != 0 || glLuid.HighPart != 0);
+            }
+            m_requestedBackend = clampedReq;
+            if (!InitDeviceBackend(pluginDir, glLuid, haveGlLuid, clampedReq))
+            {
+                Shutdown(&gl);
+                return false;
+            }
+            m_asyncInitState.store(static_cast<int>(AsyncInitState::DeviceReady), std::memory_order_release);
+        }
+
+        // Phase 2 on GL thread (~30ms): acquire hidden child HWND on parent UI thread,
+        // then create DXGI swapchain and shared GL/D3D12 textures.
         if (!m_childHwnd)
         {
             m_childHwnd = AcquireChildOnParentThread(parentHwnd, width, height);
             if (!m_childHwnd)
-                return false;
-            omwhdr::LogInfo("[D3D12] Created click-through child HWND on parent UI thread (parentTid=%lu, childTid=%lu)",
+                return false; // Non-blocking: retry next frame without tearing down D3D12/Streamline!
+            m_childVisible = false;
+            omwhdr::LogInfo("[D3D12] Created hidden click-through child HWND on parent UI thread (parentTid=%lu, childTid=%lu)",
                 GetWindowThreadProcessId(parentHwnd, nullptr), GetWindowThreadProcessId(m_childHwnd, nullptr));
         }
-        else
+
         {
             RECT cRc{};
             if (GetClientRect(m_childHwnd, &cRc) &&
@@ -1922,90 +2115,17 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
         m_parentHwnd = parentHwnd;
         m_width = width;
         m_height = height;
-        m_requestedBackend = clampedReq;
 
-        auto tryInitBackend = [&](int backend) -> bool {
-            m_activeBackend = backend;
-            if (backend == 1)
-            {
-                if (!InitStreamline(pluginDir))
-                    return false;
-                InitFidelityFX(pluginDir);
-                if (!CreateDeviceAndQueue(gl, true))
-                    return false;
-                if (!m_dlssGSupported)
-                {
-                    omwhdr::LogWarn("[FG] NVIDIA DLSS-G unsupported on this GPU/OS; falling back to AMD FSR 3.1 FG");
-                    return false;
-                }
-            }
-            else if (backend == 2)
-            {
-                if (!InitFidelityFX(pluginDir))
-                    return false;
-                InitStreamline(pluginDir);
-                if (!CreateDeviceAndQueue(gl, false))
-                    return false;
-            }
-            else
-            {
-                // Backend 0: plain D3D12 HDR10/SDR presenter (no FG DLLs required, SR still works if available)
-                InitStreamline(pluginDir);
-                InitFidelityFX(pluginDir);
-                if (!CreateDeviceAndQueue(gl, false))
-                    return false;
-            }
-
-            const bool hdrOn = IsDisplayHdrActive(parentHwnd);
-            if (!CreateChildWindowAndSwapchain(parentHwnd, width, height, hdrOn))
-                return false;
-            if (!CreatePipelineAndDescriptors())
-                return false;
-            if (!CreateUpscalerComputePipeline())
-                return false;
-            if (!CreateSharedTextures(width, height, gl))
-                return false;
-            CreateUpscalerSemaphores(gl);
-            return true;
-        };
-
-        auto resetKeepChild = [&]() {
-            HWND keepChild = m_childHwnd;
-            m_childHwnd = nullptr;
-            Shutdown(&gl);
-            m_childHwnd = keepChild;
-            m_parentHwnd = parentHwnd;
-            m_width = width;
-            m_height = height;
-            m_requestedBackend = clampedReq;
-        };
-
-        // Ordered fallback chain across GPUs (RTX 50/40, RTX 20/30, AMD, Intel):
-        //  - Auto (0) or DLSS-G (1): DLSS-G -> FSR 3.1 FG -> Plain D3D12 HDR10/SDR
-        //  - FSR 3.1 FG (2):         FSR 3.1 FG -> DLSS-G -> Plain D3D12 HDR10/SDR
-        int order[3] = { 1, 2, 0 };
-        if (clampedReq == 2)
-        {
-            order[0] = 2;
-            order[1] = 1;
-            order[2] = 0;
-        }
-        bool inited = false;
-        for (int idx = 0; idx < 3; ++idx)
-        {
-            if (idx > 0) resetKeepChild();
-            if (tryInitBackend(order[idx]))
-            {
-                inited = true;
-                break;
-            }
-        }
-        if (!inited)
+        const bool hdrOn = IsDisplayHdrActive(parentHwnd);
+        if (!CreateChildWindowAndSwapchain(parentHwnd, width, height, hdrOn) ||
+            !CreateSharedTextures(width, height, gl))
         {
             Shutdown(&gl);
             return false;
         }
+        CreateUpscalerSemaphores(gl);
 
+        m_asyncInitState.store(static_cast<int>(AsyncInitState::Idle), std::memory_order_relaxed);
         m_initialized = true;
         return true;
     }
@@ -2088,8 +2208,22 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
         return true;
     }
 
-    void D3D12StreamlinePresenter::Shutdown(const GlProcs* gl)
+    void D3D12StreamlinePresenter::Shutdown(const GlProcs* gl, bool fromProcessDetach)
     {
+        CancelAsyncChildAcquire();
+        if (m_asyncInitThread.joinable())
+        {
+            if (fromProcessDetach)
+            {
+                // Under DLL_PROCESS_DETACH loader lock we must neither join nor tear down
+                // device/module state that the worker thread may still be touching.
+                m_asyncInitThread.detach();
+                m_asyncInitState.store(static_cast<int>(AsyncInitState::Idle), std::memory_order_relaxed);
+                return;
+            }
+            m_asyncInitThread.join();
+        }
+        m_asyncInitState.store(static_cast<int>(AsyncInitState::Idle), std::memory_order_relaxed);
         if (m_activeBackend == 2 && m_fsr3Initialized && m_ffxFgCtx && g_ffx.configure)
         {
             ffxConfigureDescFrameGeneration offCfg{};
@@ -2128,26 +2262,13 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
 
         m_hudlessHdr10.Reset();
         m_uiAlphaTex.Reset();
-        m_pso.Reset();
-        m_rootSig.Reset();
-        m_srvHeap.Reset();
-        m_rtvHeap.Reset();
-        m_upPostPso.Reset();
-        m_upPostRootSig.Reset();
-        m_upPostHeap.Reset();
         for (uint32_t i = 0; i < kBufferCount; ++i)
         {
             m_backBuffers[i].Reset();
-            m_cmdAllocators[i].Reset();
             m_fenceValues[i] = 0;
         }
         for (uint32_t i = 0; i < kUpRingSize; ++i)
-        {
-            m_upCmdAllocators[i].Reset();
             m_upRingFenceValues[i] = 0;
-        }
-        m_cmdList.Reset();
-        m_upCmdList.Reset();
         m_proxySwapChain.Reset();
 
         if (m_ffxSwapChainCtx && g_ffx.destroyContext)
@@ -2156,19 +2277,7 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
             m_ffxSwapChainCtx = nullptr;
         }
 
-        m_cmdQueue.Reset();
-        m_fence.Reset();
-        if (m_fenceEvent) { CloseHandle(m_fenceEvent); m_fenceEvent = nullptr; }
-
-        if (m_slInitialized && g_sl.shutdown)
-        {
-            g_sl.shutdown();
-            m_slInitialized = false;
-        }
-        m_proxyDevice = nullptr;
-        m_proxyFactory = nullptr;
-        m_nativeDevice.Reset();
-        m_nativeFactory.Reset();
+        ShutdownDeviceOnly();
 
         if (m_childHwnd)
         {
@@ -2177,28 +2286,10 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
             else
                 PostMessageW(m_childHwnd, WM_CLOSE, 0, 0);
             m_childHwnd = nullptr;
+            m_childVisible = false;
         }
-        if (m_slModule)
-        {
-            FreeLibrary(m_slModule);
-            m_slModule = nullptr;
-        }
-        g_sl = {};
-        if (m_ffxModule)
-        {
-            FreeLibrary(m_ffxModule);
-            m_ffxModule = nullptr;
-        }
-        g_ffx = {};
 
         m_initialized = false;
-        m_fsr3Initialized = false;
-        m_activeBackend = 0;
-        m_dlssGSupported = false;
-        m_dlssSrSupported = false;
-        m_fsrSrSupported = false;
-        m_reflexSupported = false;
-        m_dynamicMfgSupported = false;
         m_appliedFgValid = false;
         m_appliedReflexMode = -1;
         m_appliedDlssSrMode = -1;
@@ -2215,6 +2306,14 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
         m_loggedSrFallback = false;
         m_width = 0;
         m_height = 0;
+    }
+
+    void D3D12StreamlinePresenter::SetVisible(bool visible)
+    {
+        if (!m_childHwnd || m_childVisible == visible)
+            return;
+        m_childVisible = visible;
+        ShowWindowAsync(m_childHwnd, visible ? SW_SHOWNA : SW_HIDE);
     }
 
     const char* D3D12StreamlinePresenter::ActiveUpscalerName() const
@@ -2857,7 +2956,8 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
         float fallbackSdrNits,
         const CameraMeta& cam,
         const FgSettings& fg,
-        bool hdrDisplayActive)
+        bool hdrDisplayActive,
+        bool uiColorKeyBlack)
     {
         if (!m_initialized || !m_proxySwapChain || !glSceneTex)
         {
@@ -3019,7 +3119,7 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
         struct RootConsts { float uiScale; float fallbackScale; uint32_t flags; uint32_t debugView; float resX; float resY; } rcConsts{};
         rcConsts.uiScale = uiPaperWhiteNits / 80.0f;
         rcConsts.fallbackScale = fallbackSdrNits / 80.0f;
-        rcConsts.flags = (sceneIsHdrLinear ? 1u : 0u) | (hasUiOverlay ? 2u : 0u) | (m_hdrColorSpaceActive ? 4u : 0u);
+        rcConsts.flags = (sceneIsHdrLinear ? 1u : 0u) | (hasUiOverlay ? 2u : 0u) | (m_hdrColorSpaceActive ? 4u : 0u) | (uiColorKeyBlack ? 8u : 0u);
         rcConsts.debugView = static_cast<uint32_t>(std::clamp(fg.debugView, 0, 5));
         rcConsts.resX = static_cast<float>(m_width);
         rcConsts.resY = static_cast<float>(m_height);
