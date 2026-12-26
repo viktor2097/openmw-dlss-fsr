@@ -1,7 +1,7 @@
 uniform_int uUpscalerBackend {
-    header = "Super Resolution (DLSS / FSR)";
-    display_name = "Upscaler (0=Off, 1=Auto, 2=DLSS-SR, 3=FSR 3.1/4)";
-    description = "0 = Native (Off), 1 = Auto (DLSS-SR on NVIDIA RTX, FSR 4 ML on RX 9000 / FSR 3.1.6 on older AMD/Intel), 2 = NVIDIA DLSS-SR (falls back to FSR on non-RTX), 3 = AMD FSR 4 / 3.1.6.";
+    header = "Super Resolution";
+    display_name = "Upscaler";
+    description = "0 = Off (Native), 1 = Auto (DLSS-SR on NVIDIA RTX, FSR 4/3.1 on AMD/Intel), 2 = NVIDIA DLSS-SR, 3 = AMD FSR 4 / 3.1.";
     default = 1;
     min = 0;
     max = 3;
@@ -9,8 +9,8 @@ uniform_int uUpscalerBackend {
 }
 
 uniform_int uQualityMode {
-    display_name = "Quality (0=NativeAA/DLAA, 1=Qual, 2=Bal, 3=Perf, 4=UPerf, 5=Custom)";
-    description = "0 = 100% NativeAA/DLAA, 1 = 67% Quality, 2 = 58% Balanced, 3 = 50% Performance, 4 = 33% Ultra Perf, 5 = Custom Scale below.";
+    display_name = "Quality Mode";
+    description = "0 = NativeAA/DLAA (100%), 1 = Quality (67%), 2 = Balanced (58%), 3 = Performance (50%), 4 = Ultra Perf (33%), 5 = Custom Scale.";
     default = 1;
     min = 0;
     max = 5;
@@ -18,8 +18,8 @@ uniform_int uQualityMode {
 }
 
 uniform_float uCustomScale {
-    display_name = "Custom Render Scale";
-    description = "Per-dimension render scale used when Quality Mode = 5 (0.33 = 33%, 1.0 = 100%).";
+    display_name = "Custom Scale";
+    description = "Per-dimension render scale when Quality Mode = 5 (0.33 = 33%, 1.0 = 100%).";
     default = 0.67;
     min = 0.33;
     max = 1.0;
@@ -27,8 +27,8 @@ uniform_float uCustomScale {
 }
 
 uniform_int uDlssPreset {
-    display_name = "DLSS Preset (0=Auto, 1=K, 2=J, 3=M, 4=L)";
-    description = "Auto uses DLSS 4.5 Preset M on RTX 40/50 (native FP8, linear-HDR accurate), Preset K on RTX 20/30 (fast), and Preset L for Ultra Perf.";
+    display_name = "DLSS Preset";
+    description = "0 = Auto (Preset M on RTX 40/50, K on RTX 20/30, L for Ultra Perf), 1 = K, 2 = J, 3 = M, 4 = L.";
     default = 0;
     min = 0;
     max = 4;
@@ -36,7 +36,7 @@ uniform_int uDlssPreset {
 }
 
 uniform_float uUpSharpness {
-    display_name = "FSR RCAS Sharpness";
+    display_name = "FSR Sharpness";
     description = "AMD FSR 3.1 built-in RCAS sharpening strength (0.0 = off, 1.0 = max).";
     default = 0.25;
     min = 0.0;
@@ -45,8 +45,8 @@ uniform_float uUpSharpness {
 }
 
 uniform_float uMipBiasOffset {
-    display_name = "Texture MIP Bias Offset";
-    description = "Extra MIP LOD bias added to automatic log2(renderScale) bias (-0.5 recommended for crisp textures; 0 = exact scale compensation).";
+    display_name = "MIP Bias Offset";
+    description = "Extra texture MIP LOD bias added to automatic log2(renderScale) bias (-0.5 recommended; 0 = exact scale).";
     default = -0.5;
     min = -2.0;
     max = 1.0;
@@ -54,15 +54,15 @@ uniform_float uMipBiasOffset {
 }
 
 uniform_bool uLinearHdr {
-    display_name = "Linear HDR Upscaling";
-    description = "Decodes OpenMW's extended sRGB FP16 scene to linear light before DLSS/FSR and re-encodes afterwards (recommended for both SDR and HDR).";
+    display_name = "Linear HDR Space";
+    description = "Decodes OpenMW's extended sRGB FP16 scene to linear light before upscaling and re-encodes afterwards (recommended).";
     default = true;
 }
 
 uniform_int uFgBackend {
-    header = "Frame Generation (DLSS-G / FSR 3.1/4)";
-    display_name = "FG Backend (0=Auto, 1=DLSS-G, 2=FSR FG)";
-    description = "0 = Auto (DLSS-G on RTX 40/50, FSR 4/3.1 FG on AMD/Intel/RTX 20-30), 1 = NVIDIA DLSS-G (auto-falls back to FSR if unsupported), 2 = AMD FSR 4 ML (RX 9000) / FSR 3.1 FG (2x, any DX12 GPU).";
+    header = "Frame Generation";
+    display_name = "FG Backend";
+    description = "0 = Auto (DLSS-G on RTX 40/50, FSR FG on AMD/Intel/RTX 20-30), 1 = NVIDIA DLSS-G, 2 = AMD FSR 4 / 3.1 FG.";
     default = 0;
     min = 0;
     max = 2;
@@ -70,8 +70,8 @@ uniform_int uFgBackend {
 }
 
 uniform_int uFgMode {
-    display_name = "FG Mode (0=Off, 1=Fixed, 2=Dynamic MFG)";
-    description = "0 = Off, 1 = On (2x-6x on DLSS-G, 2x on FSR 3.1), 2 = Dynamic Multi-Frame Gen (RTX 50 DLSS-G; acts as Fixed on other GPUs).";
+    display_name = "FG Mode";
+    description = "0 = Off, 1 = Fixed (2x-6x on DLSS-G, 2x on FSR), 2 = Dynamic Multi-Frame Gen (RTX 50 DLSS-G).";
     default = 0;
     min = 0;
     max = 2;
@@ -79,8 +79,8 @@ uniform_int uFgMode {
 }
 
 uniform_int uFgMultiplier {
-    display_name = "Frame Multiplier (2x - 6x)";
-    description = "Used when FG Mode = 1 (Fixed). Clamped automatically to your GPU max (RTX 50 = up to 6x, RTX 40 = 2x, FSR 3.1 FG = 2x).";
+    display_name = "FG Multiplier";
+    description = "Frame multiplier for Fixed mode (2x - 6x). Clamped automatically to GPU max (RTX 50 = 6x, RTX 40 / FSR = 2x).";
     default = 2;
     min = 2;
     max = 6;
@@ -88,8 +88,8 @@ uniform_int uFgMultiplier {
 }
 
 uniform_float uFgDynamicTargetFps {
-    display_name = "Dynamic Target FPS (0 = Monitor Hz)";
-    description = "Used when FG Mode = 2 (Dynamic MFG). 0 auto-detects your display refresh rate.";
+    display_name = "Dynamic Target FPS";
+    description = "Target FPS when FG Mode = 2 (Dynamic MFG). 0 auto-detects monitor refresh rate.";
     default = 0.0;
     min = 0.0;
     max = 480.0;
@@ -97,8 +97,8 @@ uniform_float uFgDynamicTargetFps {
 }
 
 uniform_int uReflexMode {
-    display_name = "NVIDIA Reflex (0=Off, 1=On, 2=On+Boost)";
-    description = "Low-latency pacing for NVIDIA DLSS Frame Generation (automatically enforced at >= On while DLSS-G is active).";
+    display_name = "NVIDIA Reflex";
+    description = "0 = Off, 1 = On, 2 = On + Boost (enforced >= On while DLSS-G is active).";
     default = 2;
     min = 0;
     max = 2;
@@ -106,15 +106,104 @@ uniform_int uReflexMode {
 }
 
 uniform_bool uFgUiRecomp {
-    display_name = "UI Recomposition (Anti-Smear HUD)";
-    description = "Separates MyGUI HUD/menus from the 3D scene so crosshair, text, and health bars stay sharp during Frame Generation.";
+    display_name = "UI Protection";
+    description = "Separates MyGUI HUD/menus from the 3D scene so crosshair, text, and health bars stay sharp during Frame Gen.";
     default = true;
+}
+
+uniform_int uNrEnable {
+    header = "DLSS 5 Neural Rendering";
+    display_name = "Enable DLSS 5";
+    description = "0 = Off, 1 = On. Runs NVIDIA DLSS 5 Neural Rendering (NGX Feature 18) Pre-SR or at native res. Requires streamline\\nvngx_dlssnr.dll; zero cost when Off.";
+    default = 0;
+    min = 0;
+    max = 1;
+    step = 1;
+}
+
+uniform_int uNrStyle {
+    display_name = "Style";
+    description = "0 = Balanced (default), 1 = Sharp (heightened edges/detail), 2 = Cinematic (smoother tonal grading).";
+    default = 0;
+    min = 0;
+    max = 2;
+    step = 1;
+}
+
+uniform_int uNrPreset {
+    display_name = "Model Preset";
+    description = "0 = Auto, 1 = Original (full model), 2 = Optimized (faster 310.9.16+ model).";
+    default = 0;
+    min = 0;
+    max = 2;
+    step = 1;
+}
+
+uniform_int uNrPasses {
+    display_name = "Passes (1 - 3)";
+    description = "Number of sequential DLSS 5 neural passes (1 = normal, 2-3 = stronger neural look at 2x-3x GPU cost; each pass keeps independent temporal history).";
+    default = 1;
+    min = 1;
+    max = 3;
+    step = 1;
+}
+
+uniform_float uNrIntensity {
+    display_name = "Intensity";
+    description = "Global DLSS 5 neural enhancement strength (0.0 - 1.0).";
+    default = 0.85;
+    min = 0.0;
+    max = 1.0;
+    step = 0.05;
+}
+
+uniform_float uNrLocalTone {
+    display_name = "Local Tone";
+    description = "Local lighting and contrast strength (0.0 - 1.0).";
+    default = 0.5;
+    min = 0.0;
+    max = 1.0;
+    step = 0.05;
+}
+
+uniform_float uNrLocalStruct {
+    display_name = "Local Structure";
+    description = "Surface micro-detail and structure synthesis strength (0.0 - 1.0).";
+    default = 0.5;
+    min = 0.0;
+    max = 1.0;
+    step = 0.05;
+}
+
+uniform_bool uNrAutoMask {
+    header = "DLSS 5 Character Mask";
+    display_name = "Auto Character Mask";
+    description = "Enables DLSS 5's built-in automatic character/skin segmentation mask (DLSSNR.UseAutoMask).";
+    default = true;
+}
+
+uniform_float uNrSkinStruct {
+    display_name = "Skin Structure";
+    description = "Character skin detail strength when Auto Character Mask is On (-0.05 = Auto/default, 0.0 = smooth skin, up to 2.0 = max detail).";
+    default = -0.05;
+    min = -0.05;
+    max = 2.0;
+    step = 0.05;
+}
+
+uniform_int uNrMaskBlend {
+    display_name = "Mask Blend Mode";
+    description = "Controls how masked character/skin regions blend back into the scene (DLSSNR.MaskBlendMode: 0, 1, or 2).";
+    default = 0;
+    min = 0;
+    max = 2;
+    step = 1;
 }
 
 uniform_int uUpDebugView {
     header = "Diagnostics";
-    display_name = "Upscaler Debug (0=Off, 1=Split, 2=RawBilinear, 3=MV, 4=Depth)";
-    description = "0 = Off, 1 = Split screen (Left=Bilinear render-res, Right=DLSS/FSR), 2 = Raw render-res bilinear, 3 = Unjittered MV direction, 4 = Raw Reverse-Z Depth.";
+    display_name = "Upscaler Debug";
+    description = "0 = Off, 1 = Split screen (Left=Bilinear, Right=DLSS/FSR), 2 = Raw Bilinear, 3 = Motion Vectors, 4 = Reverse-Z Depth.";
     default = 0;
     min = 0;
     max = 4;
@@ -122,8 +211,8 @@ uniform_int uUpDebugView {
 }
 
 uniform_int uFgDebugView {
-    display_name = "FG Debug (0=Off,1=MV,2=Speed,3=Depth,4=UIMask,5=UI)";
-    description = "Inspects exact D3D12 buffers fed to Frame Gen: 1=MV direction, 2=MV speed heatmap, 3=Reverse-Z depth, 4=UI Alpha mask, 5=Separated UI only.";
+    display_name = "FG Debug";
+    description = "0 = Off, 1 = MV Direction, 2 = MV Speed Heatmap, 3 = Depth, 4 = UI Alpha Mask, 5 = Separated UI Only.";
     default = 0;
     min = 0;
     max = 5;
@@ -223,6 +312,12 @@ fragment up_meta(target=RT_UpMeta) {
         else if (idx == 15) v = vec4(uUpSharpness, uMipBiasOffset, uLinearHdr ? 1.0 : 0.0, float(uUpDebugView));
         else if (idx == 16) v = vec4(float(uFgBackend), float(uFgMode), float(uFgMultiplier), uFgDynamicTargetFps);
         else if (idx == 17) v = vec4(float(uReflexMode), uFgUiRecomp ? 1.0 : 0.0, float(uFgDebugView), 20260401.0);
+        else if (idx == 18) v = vec4(float(uNrEnable), uNrIntensity, uNrLocalTone, uNrLocalStruct);
+        else if (idx == 19)
+        {
+            int nrPacked = uNrPreset + uNrPasses * 8 + (uNrAutoMask ? 64 : 0) + uNrMaskBlend * 128;
+            v = vec4(float(uNrStyle), float(nrPacked), uNrSkinStruct, 20260403.0);
+        }
         omw_FragColor = v;
     }
 }
@@ -233,7 +328,7 @@ fragment up_color(target=RT_UpColor) {
     void main()
     {
         const float OPENMW_UPSCALER_COLOR_PASS = 1.0;
-        if (uUpscalerBackend == 0)
+        if (uUpscalerBackend == 0 && uNrEnable == 0)
         {
             omw_FragColor = vec4(0.0);
             return;
@@ -250,7 +345,7 @@ fragment up_depth(target=RT_UpDepth) {
     void main()
     {
         const float OPENMW_UPSCALER_DEPTH_PASS = 1.0;
-        if (uUpscalerBackend == 0 && uFgMode == 0 && uFgDebugView == 0)
+        if (uUpscalerBackend == 0 && uFgMode == 0 && uFgDebugView == 0 && uNrEnable == 0)
         {
             omw_FragColor = vec4(0.0);
             return;
@@ -270,7 +365,7 @@ fragment up_mvec(target=RT_UpMvec) {
     void main()
     {
         const float OPENMW_UPSCALER_MVEC_PASS = 1.0;
-        if (uUpscalerBackend == 0 && uFgMode == 0 && uFgDebugView == 0)
+        if (uUpscalerBackend == 0 && uFgMode == 0 && uFgDebugView == 0 && uNrEnable == 0)
         {
             omw_FragColor = vec4(0.0);
             return;
@@ -328,7 +423,7 @@ fragment up_output {
 }
 
 technique {
-    description = "NVIDIA DLSS & AMD FSR 3.1 Super Resolution + Frame Generation for OpenMW. Place FIRST in F2 chain (works standalone in SDR, with post-FX packs, or with stock true_hdr.omwfx in HDR10).";
+    description = "NVIDIA DLSS & AMD FSR 3.1 Super Resolution + Frame Generation (+ optional DLSS 5 Neural Rendering on Windows) for OpenMW. Place FIRST in F2 chain.";
     version = "1.0";
     author = "openmw-dlss-fsr";
     passes = up_meta, up_color, up_depth, up_mvec, up_output;

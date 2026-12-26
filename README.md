@@ -5,7 +5,7 @@ Windows uses a ReShade 6+ OpenGL-to-D3D12 addon. Linux uses a standalone `LD_PRE
 
 ## What it supports
 
-- NVIDIA DLSS 4.5 SR / DLAA (RTX 20/30/40/50), DLSS-G 2x (RTX 40/50), Multi Frame Gen / Dynamic MFG up to 6x (RTX 50), and NVIDIA Reflex
+- NVIDIA DLSS 4.5 SR / DLAA (RTX 20/30/40/50), DLSS-G 2x (RTX 40/50), Multi Frame Gen / Dynamic MFG up to 6x (RTX 50), NVIDIA Reflex, and optional DLSS 5 Neural Rendering (Windows)
 - AMD FSR 3.1 / FSR 4 (RDNA 4 on Windows, FSR 3.1.4 on Linux) and AMD FSR 3.1 2x frame generation (works on AMD, NVIDIA, and Intel)
 - Real engine inputs: lower-res 3D rendering, Halton jitter, texture MIP bias, Reverse-Z depth, motion vectors, camera matrices, dynamic-object reactive mask for FSR 3.1 SR, and separate UI rendering so HUD/menus are not smeared by frame gen
 - Compatible with Rafael's Shader Pack, Enhanced PBR Lighting, and `true_hdr.omwfx`
@@ -22,6 +22,14 @@ Windows uses a ReShade 6+ OpenGL-to-D3D12 addon. Linux uses a standalone `LD_PRE
 6. Press F2 in-game and put `omw_dlss_fsr` first in your shader list.
 
 If you also use `true_hdr.omwfx`: keep `true_hdr` last in the F2 list and remove `openmw_true_hdr.addon64` so the two addons don't conflict (`openmw_dlss_fsr.addon64` handles `true_hdr.omwfx` directly).
+
+## DLSS 5 Neural Rendering (Optional, Windows / NVIDIA RTX)
+
+Optional support for NVIDIA DLSS 5 Neural Rendering (NGX Feature 18), fed with OpenMW's HUD-less color, Reverse-Z depth, and unjittered camera motion vectors, with highlight-preserving HDR encode/resolve when `true_hdr.omwfx` is active.
+
+- **Off by default** with zero overhead and no DLL loads when disabled or when `nvngx_dlssnr.dll` is absent.
+- Place your own `nvngx_dlssnr.dll` in `<OpenMW>\streamline\nvngx_dlssnr.dll` (or next to `openmw.exe`). Not shipped here due to NVIDIA licensing.
+- Enable **Enable DLSS 5** under **DLSS 5 Neural Rendering** in the F2 menu (`Style`, `Model Preset`, `Passes 1-3`, `Intensity`, `Local Tone`, `Local Structure`, and `Character Mask` controls). Runs Pre-SR when DLSS/FSR SR is active, or at native resolution when Upscaler is Off.
 
 ## Linux install
 

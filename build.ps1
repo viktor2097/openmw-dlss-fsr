@@ -23,9 +23,9 @@ $cmd = @"
 call "$vcvars" >nul
 cl.exe /nologo /std:c++20 /O2 /EHsc /MD /W4 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN ^
   /I"$reshadeInc" /I"$slInc" /I"$ffxApiInc" /I"$ffxFgInc" /I"$ffxUpInc" /I"$root\src" /I"$root\shared" ^
-  "$root\src\config.cpp" "$root\src\d3d12_sl_presenter.cpp" "$root\src\reshade_addon.cpp" ^
+  "$root\src\config.cpp" "$root\src\dlss_nr_pass.cpp" "$root\src\d3d12_sl_presenter.cpp" "$root\src\reshade_addon.cpp" ^
   /Fo"$buildDir\\" /Fe"$outDll" /LD ^
-  /link /IMPLIB:"$buildDir\openmw_dlss_fsr.lib" d3d12.lib dxgi.lib d3dcompiler.lib opengl32.lib user32.lib gdi32.lib
+  /link /IMPLIB:"$buildDir\openmw_dlss_fsr.lib" d3d12.lib dxgi.lib d3dcompiler.lib opengl32.lib user32.lib gdi32.lib advapi32.lib psapi.lib
 "@
 
 $bat = Join-Path $buildDir "compile.bat"

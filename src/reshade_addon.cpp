@@ -22,6 +22,7 @@ namespace
     using Clock = std::chrono::steady_clock;
 
     constexpr float kUnifiedMetaMagic = 20260401.0f;
+    constexpr float kNrMetaMagic      = 20260403.0f;
 
     struct FboClassification
     {
@@ -98,6 +99,7 @@ namespace
         float mipLodBias = 0.0f;
 
         bool upscalerActiveThisFrame = false;
+        bool nrOnlyActiveThisFrame = false;
         bool sawUpscalerShaderLastFrame = false;
         bool sawUpscalerShaderThisFrame = false;
         bool upMetaRanThisFrame = false;
@@ -827,6 +829,25 @@ namespace
             out.cam.fg.reflexMode       = std::clamp(static_cast<int>(std::lround(buf[68])), 0, 2);
             out.cam.fg.uiRecomposition  = (buf[69] > 0.5f);
             out.cam.fg.debugView        = std::clamp(static_cast<int>(std::lround(buf[70])), 0, 5);
+
+            if (std::fabs(buf[79] - kNrMetaMagic) < 1.0f)
+            {
+                out.up.nr.enabled     = (buf[72] > 0.5f);
+                out.up.nr.intensity   = std::clamp(buf[73], 0.0f, 1.0f);
+                out.up.nr.localTone   = std::clamp(buf[74], 0.0f, 1.0f);
+                out.up.nr.localStruct = std::clamp(buf[75], 0.0f, 1.0f);
+                out.up.nr.style       = std::clamp(static_cast<int>(std::lround(buf[76])), 0, 2);
+                const int packed      = static_cast<int>(std::lround(buf[77]));
+                out.up.nr.preset      = std::clamp(packed & 7, 0, 2);
+                out.up.nr.passes      = std::clamp((packed >> 3) & 7, 1, 3);
+                out.up.nr.useAutoMask = ((packed >> 6) & 1) != 0;
+                out.up.nr.maskBlend   = std::clamp((packed >> 7) & 3, 0, 2);
+                out.up.nr.skinStruct  = (buf[78] < 0.0f) ? -1.0f : std::clamp(buf[78], 0.0f, 2.0f);
+            }
+            else
+            {
+                out.up.nr = {};
+            }
         }
         else
         {
@@ -858,6 +879,18 @@ namespace
             g_state.presenter.IsInitialized() &&
             resolved != omwfg::UpscalerBackend::Off &&
             g_state.width >= 160 && g_state.height >= 120;
+
+        const bool wantNr =
+            g_state.sawUpscalerShaderLastFrame &&
+            g_state.presenter.IsInitialized() &&
+            g_state.activeUpSettings.nr.enabled &&
+            g_state.presenter.IsDlssNrAvailable() &&
+            g_state.width >= 160 && g_state.height >= 120;
+
+        if (!wantNr && g_state.presenter.IsDlssNrActive())
+            g_state.presenter.ReleaseDlssNrResources();
+
+        g_state.nrOnlyActiveThisFrame = !wantUpscale && wantNr;
 
         const bool wasActive = g_state.upscalerActiveThisFrame;
         g_state.upscalerActiveThisFrame = wantUpscale;
@@ -1598,7 +1631,7 @@ namespace
                 g_state.activeUpSettings = meta.up;
             }
 
-            if (g_state.upscalerActiveThisFrame &&
+            if ((g_state.upscalerActiveThisFrame || g_state.nrOnlyActiveThisFrame) &&
                 g_state.upColorTex && g_state.upDepthTex && g_state.upMvecTex &&
                 g_state.presenter.IsInitialized())
             {
@@ -1610,13 +1643,20 @@ namespace
                 g_state.lastUpFrameTime = now;
 
                 omwfg::UpscalerSettings runSettings = g_state.activeUpSettings;
-                if (runSettings.backend == omwfg::UpscalerBackend::Off &&
-                    thisFrameSettings.backend != omwfg::UpscalerBackend::Off)
+                if (g_state.upscalerActiveThisFrame)
                 {
-                    runSettings.backend = thisFrameSettings.backend;
+                    if (runSettings.backend == omwfg::UpscalerBackend::Off &&
+                        thisFrameSettings.backend != omwfg::UpscalerBackend::Off)
+                    {
+                        runSettings.backend = thisFrameSettings.backend;
+                    }
+                    runSettings.quality = thisFrameSettings.quality;
+                    runSettings.customScale = thisFrameSettings.customScale;
                 }
-                runSettings.quality = thisFrameSettings.quality;
-                runSettings.customScale = thisFrameSettings.customScale;
+                else
+                {
+                    runSettings.backend = omwfg::UpscalerBackend::Off;
+                }
                 runSettings.linearHdr = thisFrameSettings.linearHdr;
 
                 InternalGuard guard;
@@ -1651,7 +1691,7 @@ namespace
                 }
 
                 // Graceful fallback if ExecuteUpscale() failed while scene was rendered at sub-native size
-                if (g_state.gl.glBlitFramebuffer && g_state.upColorTex && g_state.auxSrcFbo)
+                if (g_state.upscalerActiveThisFrame && g_state.gl.glBlitFramebuffer && g_state.upColorTex && g_state.auxSrcFbo)
                 {
                     GLint prevRead = 0;
                     g_state.gl.glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevRead);
@@ -1930,7 +1970,10 @@ namespace
                 {
                     double baseFps = static_cast<double>(g_state.statsBaseFrames) / sec;
                     uint32_t presCount = g_state.presenter.LastPresentedCount();
-                    omwhdr::LogInfo("[DLSS/FSR] base=%.1f FPS | FG=%s (mode=%d mult=%dx batch=%ux) | SR=%s (%dx%d->%dx%d, up=%llu/%llu) | mode=%s ui=%d",
+                    char nrBuf[40]{};
+                    if (g_state.presenter.IsDlssNrActive())
+                        std::snprintf(nrBuf, sizeof(nrBuf), " | NR=ON (%.2fms)", g_state.presenter.LastDlssNrGpuMs());
+                    omwhdr::LogInfo("[DLSS/FSR] base=%.1f FPS | FG=%s (mode=%d mult=%dx batch=%ux) | SR=%s (%dx%d->%dx%d, up=%llu/%llu)%s | mode=%s ui=%d",
                         baseFps,
                         g_state.presenter.ActiveBackendName(),
                         cam.fg.mode, cam.fg.multiplier, presCount,
@@ -1938,6 +1981,7 @@ namespace
                         g_state.renderW, g_state.renderH, w, h,
                         static_cast<unsigned long long>(g_state.statsUpscaled),
                         static_cast<unsigned long long>(g_state.statsBaseFrames),
+                        nrBuf,
                         hdrOutput ? "HDR10" : "SDR",
                         g_state.hasUiDrawsThisFrame ? 1 : 0);
                     g_state.lastStatsTime = now;

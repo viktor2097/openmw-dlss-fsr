@@ -127,6 +127,7 @@ jobs:
           3. Copy `shaders\omw_dlss_fsr.omwfx` to `Documents\My Games\OpenMW\data\shaders\`.
           4. NVIDIA users: download the [NVIDIA Streamline SDK](https://github.com/NVIDIA-RTX/Streamline/releases) and copy these DLLs from `bin\x64\` into `<OpenMW>\streamline\`:
              `sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll`, `nvngx_dlss.dll`, `sl.dlss_g.dll`, `nvngx_dlssg.dll`, `sl.reflex.dll`, `sl.pcl.dll`
+             *(Optional DLSS 5 Neural Rendering: also place your own `nvngx_dlssnr.dll` in `<OpenMW>\streamline\` and enable **Enable DLSS 5** in F2.)*
           5. In OpenMW Launcher, enable Post-Processing and set Antialiasing to `0`. Press F2 in-game and put `omw_dlss_fsr` first in your shader list.
 
           ### Linux (`openmw-dlss-fsr-linux-__TAG__.zip`)

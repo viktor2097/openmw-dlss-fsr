@@ -2025,6 +2025,8 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
         if (!parentHwnd || width <= 0 || height <= 0)
             return false;
 
+        m_pluginDir = pluginDir;
+
         const int clampedReq = std::clamp(requestedBackend, 0, 2);
         const bool backendMatches =
             (m_requestedBackend == clampedReq) ||
@@ -2255,6 +2257,8 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
         }
 
         WaitForGpuIdle();
+        m_dlssNr.Shutdown([this]() { WaitForGpuIdle(); });
+        m_nrLinearOut.Reset();
         DestroyFsrUpscalerContext();
         DestroyFsrReactiveResources(true);
         DestroyUpscalerSemaphores(gl);
@@ -2437,6 +2441,20 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
         outRenderH = std::clamp(rh, 64, displayH);
     }
 
+    void D3D12StreamlinePresenter::ReleaseDlssNrResources()
+    {
+        bool waited = false;
+        auto waitOnce = [this, &waited]() {
+            if (!waited) { WaitForGpuIdle(); waited = true; }
+        };
+        m_dlssNr.ReleaseResources(waitOnce);
+        if (m_nrLinearOut)
+        {
+            waitOnce();
+            m_nrLinearOut.Reset();
+        }
+    }
+
     bool D3D12StreamlinePresenter::ExecuteUpscale(
         const GlProcs& gl,
         GLuint glColorInTex,
@@ -2455,9 +2473,13 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
             return false;
 
         const UpscalerBackend activeBackend = ResolveUpscalerBackend(settings.backend);
-        if (activeBackend == UpscalerBackend::Off)
+        const bool wantNr = settings.nr.enabled && m_dlssNr.HasDll(m_pluginDir);
+        if (!wantNr)
+            ReleaseDlssNrResources();
+        if (activeBackend == UpscalerBackend::Off && !wantNr)
             return false;
-        if (!m_loggedSrFallback && settings.backend != UpscalerBackend::Auto && activeBackend != settings.backend)
+        if (!m_loggedSrFallback && settings.backend != UpscalerBackend::Auto &&
+            settings.backend != UpscalerBackend::Off && activeBackend != settings.backend)
         {
             m_loggedSrFallback = true;
             omwhdr::LogWarn("[SR] Requested upscaler backend unavailable on this GPU; automatically falling back to %s",
@@ -2550,6 +2572,79 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
         Transition(m_upCmdList.Get(), sh.mvecIn.d3dTex.Get(),  D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
         bool upscaleOk = false;
+        bool nrRan = false;
+        ID3D12Resource* srColorIn = sh.colorIn.d3dTex.Get();
+
+        // 3A. Optional DLSS 5 Neural Rendering (NGX Feature 18) Pre-SR (or standalone Native 4K when SR=Off)
+        if (wantNr)
+        {
+            ID3D12Resource* nrDst = m_upscaledLinearOut.Get();
+            if (activeBackend != UpscalerBackend::Off)
+            {
+                if (!m_nrLinearOut)
+                {
+                    D3D12_HEAP_PROPERTIES hp{};
+                    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+                    D3D12_RESOURCE_DESC rd{};
+                    rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                    rd.Width = static_cast<UINT64>(m_width);
+                    rd.Height = static_cast<UINT>(m_height);
+                    rd.DepthOrArraySize = 1;
+                    rd.MipLevels = 1;
+                    rd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                    rd.SampleDesc.Count = 1;
+                    rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                    if (FAILED(m_nativeDevice->CreateCommittedResource(
+                            &hp, D3D12_HEAP_FLAG_NONE, &rd,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&m_nrLinearOut))))
+                    {
+                        omwhdr::LogError("[DLSS-NR] Failed to create m_nrLinearOut (%dx%d)", m_width, m_height);
+                    }
+                }
+                nrDst = m_nrLinearOut.Get();
+            }
+
+            if (activeBackend == UpscalerBackend::Off && m_nrLinearOut)
+            {
+                WaitForGpuIdle();
+                m_nrLinearOut.Reset();
+            }
+
+            if (nrDst)
+            {
+                nrRan = m_dlssNr.Execute(
+                    m_nativeDevice.Get(),
+                    m_cmdQueue.Get(),
+                    m_upCmdList.Get(),
+                    sh.colorIn.d3dTex.Get(),
+                    sh.depthIn.d3dTex.Get(),
+                    sh.mvecIn.d3dTex.Get(),
+                    nrDst,
+                    renderW,
+                    renderH,
+                    settings.linearHdr,
+                    cam.depthInverted,
+                    reset,
+                    settings.nr,
+                    m_pluginDir,
+                    slot,
+                    [this]() { WaitForGpuIdle(); });
+            }
+
+            if (nrRan)
+            {
+                if (activeBackend != UpscalerBackend::Off)
+                {
+                    Transition(m_upCmdList.Get(), m_nrLinearOut.Get(),
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    srColorIn = m_nrLinearOut.Get();
+                }
+                else
+                {
+                    upscaleOk = true;
+                }
+            }
+        }
 
         if (activeBackend == UpscalerBackend::DlssSr && m_dlssSrSupported && g_sl.evaluateFeature)
         {
@@ -2670,7 +2765,7 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
                 sl::Extent inExt{ 0, 0, static_cast<uint32_t>(renderW), static_cast<uint32_t>(renderH) };
                 sl::Extent outExt{ 0, 0, static_cast<uint32_t>(m_width), static_cast<uint32_t>(m_height) };
 
-                sl::Resource rInColor(sl::ResourceType::eTex2d, sh.colorIn.d3dTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                sl::Resource rInColor(sl::ResourceType::eTex2d, srColorIn, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 sl::Resource rDepth(sl::ResourceType::eTex2d,   sh.depthIn.d3dTex.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 sl::Resource rMvec(sl::ResourceType::eTex2d,    sh.mvecIn.d3dTex.Get(),  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 sl::Resource rOutColor(sl::ResourceType::eTex2d, m_upscaledLinearOut.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -2764,7 +2859,7 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
                 ffxDispatchDescUpscale dd{};
                 dd.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
                 dd.commandList = m_upCmdList.Get();
-                dd.color = ffxApiGetResourceDX12(sh.colorIn.d3dTex.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
+                dd.color = ffxApiGetResourceDX12(srColorIn, FFX_API_RESOURCE_STATE_COMPUTE_READ);
                 dd.depth = ffxApiGetResourceDX12(sh.depthIn.d3dTex.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
                 dd.motionVectors = ffxApiGetResourceDX12(sh.mvecIn.d3dTex.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
                 if (hasReactiveMask)
@@ -2797,6 +2892,12 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
                 else
                     omwhdr::LogWarn("[FSR-SR] ffxDispatch(UPSCALE) failed (rc=%u)", rc);
             }
+        }
+
+        if (nrRan && activeBackend != UpscalerBackend::Off && m_nrLinearOut)
+        {
+            Transition(m_upCmdList.Get(), m_nrLinearOut.Get(),
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
 
         if (cam.valid)

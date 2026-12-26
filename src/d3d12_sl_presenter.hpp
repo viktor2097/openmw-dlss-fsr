@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gl_defs.hpp"
+#include "dlss_nr_pass.hpp"
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
@@ -111,6 +112,7 @@ namespace omwfg
         float mipBiasOffset = -0.5f;
         bool linearHdr = true;
         int debugView = 0;          // 0=Off, 1=Split, 2=RawBilinear, 3=MV, 4=Depth
+        DlssNrSettings nr{};
     };
 
     struct FgSettings
@@ -196,7 +198,7 @@ namespace omwfg
             float& outJitterX,
             float& outJitterY);
 
-        void ResetUpscalerHistory() { m_upHasPrevCam = false; m_fsrHistValid = false; }
+        void ResetUpscalerHistory() { m_upHasPrevCam = false; m_fsrHistValid = false; m_dlssNr.ResetHistory(); }
         void SetVisible(bool visible);
 
         bool ExecuteUpscale(
@@ -217,6 +219,10 @@ namespace omwfg
         bool IsDlssGSupported() const { return m_dlssGSupported; }
         bool IsDlssSrSupported() const { return m_dlssSrSupported; }
         bool IsFsrSrSupported() const { return m_fsrSrSupported; }
+        bool IsDlssNrAvailable() { return m_dlssNr.HasDll(m_pluginDir); }
+        bool IsDlssNrActive() const { return m_dlssNr.IsActive(); }
+        double LastDlssNrGpuMs() const { return m_dlssNr.LastGpuMs(); }
+        void ReleaseDlssNrResources();
         bool IsFsr3Active() const { return m_activeBackend == 2 && m_fsr3Initialized; }
         const char* ActiveUpscalerName() const;
         const char* ActiveBackendName() const
@@ -403,5 +409,10 @@ namespace omwfg
 
         // Streamline dynamic module handle
         HMODULE m_slModule = nullptr;
+
+        // DLSS 5 Neural Rendering (NGX Feature 18, lazy-loaded when enabled & DLL present)
+        std::wstring m_pluginDir;
+        DlssNrPass m_dlssNr;
+        Microsoft::WRL::ComPtr<ID3D12Resource> m_nrLinearOut;
     };
 }
