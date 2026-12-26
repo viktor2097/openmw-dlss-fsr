@@ -67,7 +67,7 @@ jobs:
       - name: Install Linux build & test dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq g++ cmake ninja-build python3 glslang-tools libvulkan-dev libegl-dev libgl-dev libgl1-mesa-dri libegl-mesa0 mesa-vulkan-drivers
+          sudo apt-get install -y -qq g++ cmake ninja-build python3 glslang-tools zip libvulkan-dev libegl-dev libgl-dev libgl1-mesa-dri libegl-mesa0 mesa-vulkan-drivers
 
       - name: Build Linux LD_PRELOAD library
         run: bash linux/build_linux.sh --clean
@@ -89,16 +89,16 @@ jobs:
           if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
             TAG="dev-${GITHUB_SHA:0:7}"
           fi
-          TAR_NAME="openmw-dlss-fsr-linux-${TAG}.tar.gz"
-          tar -czf "$TAR_NAME" -C linux/dist .
-          echo "TAR_NAME=$TAR_NAME" >> "$GITHUB_ENV"
-          ls -lh "$TAR_NAME"
+          ZIP_NAME="openmw-dlss-fsr-linux-${TAG}.zip"
+          (cd linux/dist && zip -r "$OLDPWD/$ZIP_NAME" .)
+          echo "ZIP_NAME=$ZIP_NAME" >> "$GITHUB_ENV"
+          ls -lh "$ZIP_NAME"
 
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v4
         with:
           name: linux-release
-          path: ${{ env.TAR_NAME }}
+          path: ${{ env.ZIP_NAME }}
 
   release:
     needs: [build-windows, build-linux]
@@ -129,7 +129,7 @@ jobs:
              `sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll`, `nvngx_dlss.dll`, `sl.dlss_g.dll`, `nvngx_dlssg.dll`, `sl.reflex.dll`, `sl.pcl.dll`
           5. In OpenMW Launcher, enable Post-Processing and set Antialiasing to `0`. Press F2 in-game and put `omw_dlss_fsr` first in your shader list.
 
-          ### Linux (`openmw-dlss-fsr-linux-__TAG__.tar.gz`)
+          ### Linux (`openmw-dlss-fsr-linux-__TAG__.zip`)
           1. Extract the archive and copy `shaders/omw_dlss_fsr.omwfx` to `~/.local/share/openmw/data/shaders/`.
           2. NVIDIA users: download `libnvidia-ngx-dlss.so.*` and optionally `libnvidia-ngx-dlssg.so.*` from [NVIDIA/DLSS](https://github.com/NVIDIA/DLSS/tree/main/lib/Linux_x86_64/rel) and place them next to `libopenmw_dlss_fsr.so`.
           3. Launch OpenMW with `LD_PRELOAD=/path/to/libopenmw_dlss_fsr.so openmw` (or `./run_openmw_dlss_fsr.sh`).
@@ -139,6 +139,7 @@ jobs:
           ls -lh release-assets
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release edit "$TAG" --notes-file release-notes.md
+            gh release delete-asset "$TAG" "openmw-dlss-fsr-linux-${TAG}.tar.gz" -y >/dev/null 2>&1 || true
             gh release upload "$TAG" release-assets/* --clobber
           else
             gh release create "$TAG" release-assets/* --title "OpenMW DLSS & FSR ${TAG}" --notes-file release-notes.md
