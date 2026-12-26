@@ -14,7 +14,7 @@ Windows uses a ReShade 6+ OpenGL-to-D3D12 addon. Linux uses a standalone `LD_PRE
 
 1. Install ReShade 6+ ("Full Add-on Support") to `openmw.exe` and pick OpenGL.
 2. Put `openmw_dlss_fsr.addon64` and the `fidelityfx\` folder next to `openmw.exe`.
-3. Put `shaders\omw_dlss_fsr.omwfx` in your OpenMW shaders folder.
+3. Put `shaders\omw_dlss_fsr.omwfx` in `Documents\My Games\OpenMW\data\shaders\`.
 4. NVIDIA users: download the [NVIDIA Streamline SDK](https://github.com/NVIDIA-RTX/Streamline/releases) and copy these DLLs from `bin\x64\` into `<OpenMW>\streamline\`:
    `sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll`, `nvngx_dlss.dll`, `sl.dlss_g.dll`, `nvngx_dlssg.dll`, `sl.reflex.dll`, `sl.pcl.dll`
    (Not shipped here due to NVIDIA licensing. Skip this on AMD/Intel and FSR will be used automatically.)
