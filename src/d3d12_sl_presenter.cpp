@@ -2026,9 +2026,15 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
             return false;
 
         const int clampedReq = std::clamp(requestedBackend, 0, 2);
-        if (m_initialized && m_parentHwnd == parentHwnd && m_width == width && m_height == height &&
-            m_requestedBackend == clampedReq)
+        const bool backendMatches =
+            (m_requestedBackend == clampedReq) ||
+            (clampedReq != 0 && m_activeBackend == clampedReq) ||
+            (clampedReq <= 1 && m_requestedBackend <= 1);
+        if (m_initialized && m_parentHwnd == parentHwnd && m_width == width && m_height == height && backendMatches)
+        {
+            m_requestedBackend = clampedReq;
             return true;
+        }
 
         const bool wasInitialized = m_initialized;
         if (wasInitialized)
