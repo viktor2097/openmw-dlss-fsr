@@ -27,7 +27,7 @@ Use `./build_linux.sh --clean` for a clean rebuild. Outputs `dist/libopenmw_dlss
    LD_PRELOAD=/path/to/dist/libopenmw_dlss_fsr.so openmw
    ```
    Or use `./dist/run_openmw_dlss_fsr.sh`, or in Steam/Lutris launch options set `LD_PRELOAD=/path/to/dist/libopenmw_dlss_fsr.so %command%`.
-4. In OpenMW Launcher, enable Post-Processing and set Antialiasing to `0`. Press F2 in-game and put `omw_dlss_fsr` first in your shader list.
+4. In OpenMW Launcher, enable Post-Processing and set Antialiasing to `0`. Press F2 in-game and enable `omw_dlss_fsr` (place it after visual post-FX shaders like Rafael's Shader Pack and before `true_hdr` if used).
 
 ## Env vars
 

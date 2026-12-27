@@ -135,22 +135,22 @@ jobs:
           cat <<'EOF' > release-notes.md
           DLSS and FSR upscaling + frame generation for OpenMW 0.49 to 0.52+ on Windows x64 (Standalone zero-ReShade OpenGL-to-D3D12) and Linux x86_64 (LD_PRELOAD OpenGL-to-Vulkan).
 
-          ### Windows Standalone — Recommended (`openmw-dlss-fsr-__TAG__.zip`)
-          No ReShade required (higher CPU performance & faster startup).
+          ### Windows Standalone - Recommended (`openmw-dlss-fsr-__TAG__.zip`)
+          No ReShade required (higher CPU performance, faster startup, and full per-object/skinned motion vectors).
           1. If upgrading from the old ReShade build, remove ReShade's `opengl32.dll` and `openmw_dlss_fsr.addon64` from your OpenMW folder.
           2. Extract `opengl32.dll` and the `fidelityfx\` folder next to `openmw.exe`.
           3. Copy `shaders\omw_dlss_fsr.omwfx` to `Documents\My Games\OpenMW\data\shaders\`.
           4. NVIDIA users: download the [NVIDIA Streamline SDK](https://github.com/NVIDIA-RTX/Streamline/releases) and copy these DLLs from `bin\x64\` into `<OpenMW>\streamline\`:
              `sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll`, `nvngx_dlss.dll`, `sl.dlss_g.dll`, `nvngx_dlssg.dll`, `sl.reflex.dll`, `sl.pcl.dll`
              *(Optional DLSS 5 Neural Rendering: also place your own `nvngx_dlssnr.dll` in `<OpenMW>\streamline\` and enable **Enable DLSS 5** in F2.)*
-          5. In OpenMW Launcher, enable Post-Processing and set Antialiasing to `0`. Press F2 in-game and put `omw_dlss_fsr` first in your shader list.
+          5. In OpenMW Launcher, enable Post-Processing, set Antialiasing to `0`, and turn in-game VSync off (recommended on Windows, especially when using NVIDIA App / Adrenalin VSync or G-Sync/FreeSync). Press F2 in-game and enable `omw_dlss_fsr` (place it after visual post-FX shaders like Rafael's Shader Pack and before `true_hdr` if used).
           6. *Optional ReShade shaders (e.g. Lilium HDR Analysis):* Install ReShade in **DirectX 10/11/12 (`dxgi.dll`)** mode instead of OpenGL so OpenMW's OpenGL path stays untouched.
 
           ### Linux (`openmw-dlss-fsr-linux-__TAG__.zip`)
           1. Extract the archive and copy `shaders/omw_dlss_fsr.omwfx` to `~/.local/share/openmw/data/shaders/`.
           2. NVIDIA users: download `libnvidia-ngx-dlss.so.*` and optionally `libnvidia-ngx-dlssg.so.*` from [NVIDIA/DLSS](https://github.com/NVIDIA/DLSS/tree/main/lib/Linux_x86_64/rel) and place them next to `libopenmw_dlss_fsr.so`.
           3. Launch OpenMW with `LD_PRELOAD=/path/to/libopenmw_dlss_fsr.so openmw` (or `./run_openmw_dlss_fsr.sh`).
-          4. Set Antialiasing to `0` and put `omw_dlss_fsr` first in the F2 shader list.
+          4. Set Antialiasing to `0` and enable `omw_dlss_fsr` in the F2 shader list (after visual post-FX shaders and before `true_hdr` if used).
           EOF
           sed -i "s/__TAG__/${TAG}/g" release-notes.md
           ls -lh release-assets

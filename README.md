@@ -18,12 +18,12 @@ No ReShade required on either platform: Windows uses a minimal standalone `openg
 4. NVIDIA users: download the [NVIDIA Streamline SDK](https://github.com/NVIDIA-RTX/Streamline/releases) and copy these DLLs from `bin\x64\` into `<OpenMW>\streamline\`:
    `sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll`, `nvngx_dlss.dll`, `sl.dlss_g.dll`, `nvngx_dlssg.dll`, `sl.reflex.dll`, `sl.pcl.dll`
    (Not shipped here due to NVIDIA licensing. Skip this on AMD/Intel and FSR will be used automatically.)
-5. In OpenMW Launcher, enable Post-Processing and turn Antialiasing off (`0`).
-6. Press F2 in-game and put `omw_dlss_fsr` first in your shader list.
+5. In OpenMW Launcher, enable Post-Processing, turn Antialiasing off (`0`), and turn in-game VSync off (recommended on Windows, especially when using NVIDIA App / Adrenalin VSync or G-Sync/FreeSync).
+6. Press F2 in-game and enable `omw_dlss_fsr`. Shader order is flexible — place it **after** visual post-FX packs (like Rafael's Shader Pack / PBR) and **before** `true_hdr` (if used).
 
-**Using with `true_hdr.omwfx` (Real HDR):** Keep `true_hdr` last in the F2 list. Our standalone `opengl32.dll` handles `true_hdr.omwfx` directly (HDR10 PQ BT.2020 + UI separation) with no extra DLL needed.
+**Using with `true_hdr.omwfx` (Real HDR):** Keep `true_hdr` last in the F2 list (after `omw_dlss_fsr`). Our standalone `opengl32.dll` handles `true_hdr.omwfx` directly (HDR10 PQ BT.2020 + UI separation) with no extra DLL needed.
 
-**Optional ReShade shaders (e.g. Lilium HDR Analysis):** Install ReShade in **DirectX 10/11/12 (`dxgi.dll`)** mode instead of OpenGL — it hooks our D3D12 swapchain directly with native HDR10 PQ detection and zero OpenGL CPU overhead. *(A legacy OpenGL `.addon64` build is also kept in releases for users who specifically need OpenGL ReShade depth-buffer shaders.)*
+**Optional ReShade shaders (e.g. Lilium HDR Analysis):** Install ReShade in **DirectX 10/11/12 (`dxgi.dll`)** mode instead of OpenGL — it hooks our D3D12 swapchain directly with native HDR10 PQ detection and zero OpenGL CPU overhead. *(A legacy OpenGL `.addon64` build is also kept in releases for users who specifically need OpenGL ReShade depth-buffer shaders; note that real per-object/skinned motion vectors require the Standalone `opengl32.dll` or Linux build.)*
 
 ## DLSS 5 Neural Rendering (Optional, Windows / NVIDIA RTX)
 
