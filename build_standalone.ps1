@@ -34,6 +34,7 @@ $hooked = @(
     "wglDeleteContext",
     "wglSwapBuffers",
     "glTexImage2D",
+    "glDeleteTextures",
     "glViewport",
     "glGetIntegerv",
     "glDrawBuffer",
@@ -41,7 +42,23 @@ $hooked = @(
     "glDrawArrays",
     "glDrawElements",
     "glNewList",
-    "glEndList"
+    "glEndList",
+    "glCallList",
+    "glMatrixMode",
+    "glLoadIdentity",
+    "glLoadMatrixf",
+    "glLoadMatrixd",
+    "glMultMatrixf",
+    "glMultMatrixd",
+    "glPushMatrix",
+    "glPopMatrix",
+    "glVertexPointer",
+    "glEnable",
+    "glDisable",
+    "glScissor",
+    "glDepthMask",
+    "glColorMask",
+    "glClear"
 )
 $hookSet = [System.Collections.Generic.HashSet[string]]::new([string[]]$hooked)
 

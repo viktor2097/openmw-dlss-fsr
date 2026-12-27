@@ -7,7 +7,7 @@ No ReShade required on either platform: Windows uses a minimal standalone `openg
 
 - NVIDIA DLSS 4.5 SR / DLAA (RTX 20/30/40/50), DLSS-G 2x (RTX 40/50), Multi Frame Gen / Dynamic MFG up to 6x (RTX 50), NVIDIA Reflex, and optional DLSS 5 Neural Rendering (Windows)
 - AMD FSR 3.1 / FSR 4 (RDNA 4 on Windows, FSR 3.1.4 on Linux) and AMD FSR 3.1 2x frame generation (works on AMD, NVIDIA, and Intel)
-- Real engine inputs: lower-res 3D rendering, Halton jitter, texture MIP bias, Reverse-Z depth, motion vectors, camera matrices, dynamic-object reactive mask for FSR 3.1 SR, and separate UI rendering so HUD/menus are not smeared by frame gen
+- Real engine inputs: lower-res 3D rendering, Halton jitter, texture MIP bias, Reverse-Z depth, camera + per-object & CPU-skinned motion vectors, camera matrices, and separate UI rendering so HUD/menus are not smeared by frame gen
 - Compatible with Rafael's Shader Pack, Enhanced PBR Lighting, and `true_hdr.omwfx`
 
 ## Windows install (Standalone — No ReShade)

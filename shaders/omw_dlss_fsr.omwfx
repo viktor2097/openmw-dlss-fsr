@@ -334,13 +334,18 @@ fragment up_color(target=RT_UpColor) {
             return;
         }
         vec2 sceneUv = gl_FragCoord.xy / omw.resolution;
-        vec3 raw = omw_GetLastShader(sceneUv).rgb;
-        omw_FragColor = vec4(up_decode_linear(raw, uLinearHdr), 1.0);
+        vec4 raw = omw_GetLastShader(sceneUv);
+        // Preserve sanitized alpha channel (e.g. VAIO cloud/moon occlusion mask for downstream godrays)
+        float safeA = (raw.a >= -65504.0 && raw.a <= 65504.0) ? raw.a : 1.0;
+        omw_FragColor = vec4(up_decode_linear(raw.rgb, uLinearHdr), safeA);
     }
 }
 
 fragment up_depth(target=RT_UpDepth) {
     omw_In vec2 omw_TexCoord;
+
+    uniform sampler2D omwUpFpDepth;
+    uniform float omwUpHasFpDepth;
 
     void main()
     {
@@ -352,6 +357,17 @@ fragment up_depth(target=RT_UpDepth) {
         }
         vec2 sceneUv = gl_FragCoord.xy / omw.resolution;
         float rawDepth = omw_Texture2D(omw_SamplerDepth, sceneUv).r;
+        if (omwUpHasFpDepth > 0.5)
+        {
+            float fpD = omw_Texture2D(omwUpFpDepth, sceneUv).r;
+#if (OMW_REVERSE_Z == 1)
+            if (fpD > 1e-6)
+                rawDepth = mix(0.995, 1.0, fpD);
+#else
+            if (fpD < 0.999999)
+                rawDepth = mix(0.0, 0.005, fpD);
+#endif
+        }
         omw_FragColor = vec4(rawDepth, 0.0, 0.0, 1.0);
     }
 }
@@ -361,6 +377,10 @@ fragment up_mvec(target=RT_UpMvec) {
 
     uniform vec2 omwUpRenderRes;
     uniform vec2 omwUpJitterNdc;
+    uniform sampler2D omwUpFpDepth;
+    uniform float omwUpHasFpDepth;
+    uniform sampler2D omwUpObjMv;
+    uniform float omwUpHasObjMv;
 
     void main()
     {
@@ -373,6 +393,34 @@ fragment up_mvec(target=RT_UpMvec) {
         vec2 rRes = (omwUpRenderRes.x > 1.0 && omwUpRenderRes.y > 1.0) ? omwUpRenderRes : omw.resolution;
         vec2 sceneUv = gl_FragCoord.xy / omw.resolution;
         vec2 renderUv = gl_FragCoord.xy / rRes;
+
+        // First-person hands/weapon are camera-locked (zero camera-induced motion vector).
+        // Without this, world background depth bleeds 10-50px/frame rotation MVs onto the sword!
+        if (omwUpHasFpDepth > 0.5)
+        {
+            float fpD = omw_Texture2D(omwUpFpDepth, sceneUv).r;
+#if (OMW_REVERSE_Z == 1)
+            if (fpD > 1e-6)
+#else
+            if (fpD < 0.999999)
+#endif
+            {
+                omw_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+                return;
+            }
+        }
+
+        // Real per-object rigid & CPU-skinned motion vectors from GL MRT-3 (GL_COLOR_ATTACHMENT2, RG16F).
+        // Static/untracked pixels carry sentinel 65000.0 and fall through to camera-only reprojection.
+        if (omwUpHasObjMv > 0.5)
+        {
+            vec2 objMv = omw_Texture2D(omwUpObjMv, sceneUv).rg;
+            if (abs(objMv.x) < 16.0 && abs(objMv.y) < 16.0)
+            {
+                omw_FragColor = vec4(objMv, 0.0, 1.0);
+                return;
+            }
+        }
 
         float rawDepth = omw_Texture2D(omw_SamplerDepth, sceneUv).r;
 
@@ -423,7 +471,7 @@ fragment up_output {
 }
 
 technique {
-    description = "NVIDIA DLSS & AMD FSR 3.1 Super Resolution + Frame Generation (+ optional DLSS 5 Neural Rendering on Windows) for OpenMW. Place FIRST in F2 chain.";
+    description = "NVIDIA DLSS & AMD FSR 3.1 Super Resolution + Frame Generation (+ optional DLSS 5 Neural Rendering on Windows) for OpenMW. Place near the bottom of your F2 chain (above true_hdr / tonemap).";
     version = "1.0";
     author = "openmw-dlss-fsr";
     passes = up_meta, up_color, up_depth, up_mvec, up_output;

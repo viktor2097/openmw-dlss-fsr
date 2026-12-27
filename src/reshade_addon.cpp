@@ -23,10 +23,17 @@ namespace
 
     constexpr float kUnifiedMetaMagic = 20260401.0f;
     constexpr float kNrMetaMagic      = 20260403.0f;
+    constexpr GLenum GL_RENDERBUFFER_INTERNAL_FMT = 0x8D44;
+    constexpr GLenum GL_TEXTURE_WRAP_S_ENUM       = 0x2802;
+    constexpr GLenum GL_TEXTURE_WRAP_T_ENUM       = 0x2803;
+    constexpr GLenum GL_CLAMP_TO_EDGE_ENUM        = 0x812F;
+    constexpr int    kFpDepthTexUnit              = 15;
 
     struct FboClassification
     {
         bool isMainScene = false;
+        bool isFirstPerson = false;
+        bool isPingPong = false;
         int depthW = 0;
         int depthH = 0;
         int samples = 0;
@@ -36,13 +43,27 @@ namespace
     {
         GLint jitterLoc = -1;
         GLint uvScaleLoc = -1;
+        GLint sceneUvScaleLoc = -1;
         GLint mipBiasLoc = -1;
+        GLint exactMipBiasLoc = -1;
     };
 
     struct MvecUniforms
     {
         GLint renderResLoc = -1;
         GLint jitterNdcLoc = -1;
+        GLint fpDepthSamplerLoc = -1;
+        GLint hasFpDepthLoc = -1;
+        GLint objMvSamplerLoc = -1;
+        GLint hasObjMvLoc = -1;
+    };
+
+    struct FpDepthUniforms
+    {
+        GLint fpDepthSamplerLoc = -1;
+        GLint hasFpDepthLoc = -1;
+        GLint objMvSamplerLoc = -1;
+        GLint hasObjMvLoc = -1;
     };
 
     struct UnifiedMetaData
@@ -97,6 +118,7 @@ namespace
         float jitterNdcX = 0.0f;
         float jitterNdcY = 0.0f;
         float mipLodBias = 0.0f;
+        float exactMipLodBias = 0.0f;
 
         bool upscalerActiveThisFrame = false;
         bool nrOnlyActiveThisFrame = false;
@@ -112,14 +134,34 @@ namespace
         bool viewportCurrentlyScaled = false;
         bool needFullViewportRestore = false;
         bool boundFboIsMainScene = false;
+        bool boundFboIsFirstPerson = false;
+        bool boundFboIsPingPong = false;
+        bool warnedTrueHdrOrder = false;
         uint64_t displayListSkipCount = 0;
+
+        // First-person viewmodel depth capture (fixes world-camera MV bleed on hands/weapons)
+        GLuint primaryDepthObj = 0;
+        GLuint primaryColorRbo = 0;
+        GLuint boundDrawFbo = 0;
+        GLuint firstPersonFbo = 0;
+        bool firstPersonDrewThisFrame = false;
+        bool fpDepthCapturedThisFrame = false;
+        GLuint fpDepthFbo = 0;
+        GLuint fpDepthTex = 0;
+        GLint  fpDepthFmt = 0;
+        int    fpDepthW = 0;
+        int    fpDepthH = 0;
+        bool   fpDepthUnitDirty = false;
+        GLint  fpDepthSavedTex = 0;
 
         omwfg::CameraMeta lastCam{};
         omwfg::UpscalerSettings activeUpSettings{};
 
         std::unordered_map<uint64_t, SceneUniforms> scenePrograms;
         std::unordered_map<uint64_t, GLint> luminancePrograms;
+        std::unordered_map<uint64_t, GLint> preUpPostPrograms;
         std::unordered_map<uint64_t, MvecUniforms> mvecPrograms;
+        std::unordered_map<uint64_t, FpDepthUniforms> depthPrograms;
         std::unordered_set<uint64_t> specialPipelines; // Union of up* + trueHdr for O(1) 3D fast-path check
         std::unordered_set<uint64_t> upMetaPipelines;
         std::unordered_set<uint64_t> upColorPipelines;
@@ -129,6 +171,7 @@ namespace
 
         std::unordered_map<GLuint, FboClassification> fboCache;
         std::unordered_set<GLuint> sceneColorTextures;
+        std::unordered_set<GLuint> pingPongColorTextures;
 
         GLuint upMetaTex = 0;
         GLuint upColorTex = 0;
@@ -275,6 +318,7 @@ namespace
         loadExt(g.glBlendFuncSeparate, "glBlendFuncSeparate", "glBlendFuncSeparateEXT");
         loadExt(g.glGetUniformLocation, "glGetUniformLocation", "glGetUniformLocationARB");
         loadExt(g.glGetUniformiv, "glGetUniformiv", "glGetUniformivARB");
+        loadExt(g.glUniform1i, "glUniform1i", "glUniform1iARB");
         loadExt(g.glUniform1f, "glUniform1f", "glUniform1fARB");
         loadExt(g.glUniform2f, "glUniform2f", "glUniform2fARB");
         loadExt(g.glGenBuffers, "glGenBuffers", "glGenBuffersARB");
@@ -310,6 +354,8 @@ namespace
         if (g_state.auxDstFbo) { g.glDeleteFramebuffers(1, &g_state.auxDstFbo); g_state.auxDstFbo = 0; }
         if (g_state.auxDepthTex) { g.glDeleteTextures(1, &g_state.auxDepthTex); g_state.auxDepthTex = 0; }
         if (g_state.auxNormTex) { g.glDeleteTextures(1, &g_state.auxNormTex); g_state.auxNormTex = 0; }
+        if (g_state.fpDepthFbo) { g.glDeleteFramebuffers(1, &g_state.fpDepthFbo); g_state.fpDepthFbo = 0; }
+        if (g_state.fpDepthTex) { g.glDeleteTextures(1, &g_state.fpDepthTex); g_state.fpDepthTex = 0; }
         if (g_state.upMetaPbo && g.glDeleteBuffers) { g.glDeleteBuffers(1, &g_state.upMetaPbo); g_state.upMetaPbo = 0; }
         if (g_state.upMetaReadFbo) { g.glDeleteFramebuffers(1, &g_state.upMetaReadFbo); g_state.upMetaReadFbo = 0; }
         g_state.upMetaPboPending = false;
@@ -317,6 +363,160 @@ namespace
         g_state.auxNormFmt = 0;
         g_state.auxW = 0;
         g_state.auxH = 0;
+        g_state.fpDepthFmt = 0;
+        g_state.fpDepthW = 0;
+        g_state.fpDepthH = 0;
+    }
+
+    void CaptureFirstPersonDepth()
+    {
+        g_state.fpDepthCapturedThisFrame = false;
+        if (!g_state.firstPersonDrewThisFrame || !g_state.firstPersonFbo ||
+            !g_state.glLoaded || !g_state.gl.glBlitFramebuffer ||
+            !g_state.gl.glGetFramebufferAttachmentParameteriv ||
+            g_state.width <= 0 || g_state.height <= 0)
+            return;
+
+        InternalGuard guard;
+        auto& g = g_state.gl;
+        GLint prevRead = 0, prevDraw = 0, prevTex = 0, prevRb = 0;
+        GLboolean prevScissor = g.glIsEnabled(GL_SCISSOR_TEST);
+        g.glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevRead);
+        g.glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDraw);
+        g.glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+        if (g.glBindRenderbuffer) g.glGetIntegerv(GL_RENDERBUFFER_BINDING, &prevRb);
+        if (prevScissor) g.glDisable(GL_SCISSOR_TEST);
+
+        g.glBindFramebuffer(GL_READ_FRAMEBUFFER, g_state.firstPersonFbo);
+        GLint objType = GL_NONE, objName = 0, depthFmt = 0;
+        g.glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &objType);
+        if (objType == GL_NONE)
+            g.glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &objType);
+        if (objType == GL_RENDERBUFFER || objType == GL_TEXTURE)
+        {
+            g.glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &objName);
+            if (objName == 0)
+                g.glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &objName);
+            if (objType == GL_RENDERBUFFER && objName > 0 && g.glBindRenderbuffer && g.glGetRenderbufferParameteriv)
+            {
+                g.glBindRenderbuffer(GL_RENDERBUFFER, static_cast<GLuint>(objName));
+                g.glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_INTERNAL_FMT, &depthFmt);
+                g.glBindRenderbuffer(GL_RENDERBUFFER, static_cast<GLuint>(prevRb));
+            }
+            else if (objType == GL_TEXTURE && objName > 0 && g.glGetTexLevelParameteriv)
+            {
+                if (g.glGetError) while (g.glGetError() != GL_NO_ERROR) {}
+                g.glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(objName));
+                g.glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &depthFmt);
+                g.glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex));
+                if (depthFmt == 0)
+                {
+                    if (g.glGetError) while (g.glGetError() != GL_NO_ERROR) {}
+                    GLint prevTexMs = 0;
+                    g.glGetIntegerv(GL_TEXTURE_BINDING_2D_MULTISAMPLE, &prevTexMs);
+                    g.glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, static_cast<GLuint>(objName));
+                    g.glGetTexLevelParameteriv(GL_TEXTURE_2D_MULTISAMPLE, 0, GL_TEXTURE_INTERNAL_FORMAT, &depthFmt);
+                    g.glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, static_cast<GLuint>(prevTexMs));
+                    if (g.glGetError) while (g.glGetError() != GL_NO_ERROR) {}
+                }
+            }
+        }
+
+        if (depthFmt != 0)
+        {
+            const int dw = g_state.width;
+            const int dh = g_state.height;
+            if (!g_state.fpDepthTex || g_state.fpDepthFmt != depthFmt || g_state.fpDepthW != dw || g_state.fpDepthH != dh)
+            {
+                if (g_state.fpDepthTex) { g.glDeleteTextures(1, &g_state.fpDepthTex); g_state.fpDepthTex = 0; }
+                if (!g_state.fpDepthFbo) g.glGenFramebuffers(1, &g_state.fpDepthFbo);
+                g.glGenTextures(1, &g_state.fpDepthTex);
+                g.glBindTexture(GL_TEXTURE_2D, g_state.fpDepthTex);
+
+                GLenum srcFmt = GL_DEPTH_COMPONENT;
+                GLenum srcType = GL_FLOAT;
+                if (depthFmt == GL_DEPTH24_STENCIL8) { srcFmt = GL_DEPTH_STENCIL; srcType = GL_UNSIGNED_INT_24_8; }
+                else if (depthFmt == GL_DEPTH32F_STENCIL8) { srcFmt = GL_DEPTH_STENCIL; srcType = GL_FLOAT_32_UNSIGNED_INT_24_8_REV; }
+
+                g.glTexImage2D(GL_TEXTURE_2D, 0, depthFmt, dw, dh, 0, srcFmt, srcType, nullptr);
+                g.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                g.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                g.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S_ENUM, GL_CLAMP_TO_EDGE_ENUM);
+                g.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T_ENUM, GL_CLAMP_TO_EDGE_ENUM);
+                g.glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex));
+
+                const GLenum att = (depthFmt == GL_DEPTH24_STENCIL8 || depthFmt == GL_DEPTH32F_STENCIL8)
+                    ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT;
+                g.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_state.fpDepthFbo);
+                if (g.glDrawBuffer) g.glDrawBuffer(GL_NONE);
+                g.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+                g.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, att, GL_TEXTURE_2D, g_state.fpDepthTex, 0);
+                g_state.fpDepthFmt = depthFmt;
+                g_state.fpDepthW = dw;
+                g_state.fpDepthH = dh;
+            }
+            else
+            {
+                g.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_state.fpDepthFbo);
+            }
+
+            if (g.glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
+                g.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE)
+            {
+                const int cw = g_state.upscalerActiveThisFrame ? g_state.renderW : dw;
+                const int ch = g_state.upscalerActiveThisFrame ? g_state.renderH : dh;
+                g.glBlitFramebuffer(0, 0, cw, ch, 0, 0, cw, ch, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+                g_state.fpDepthCapturedThisFrame = true;
+            }
+        }
+
+        g.glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevRead));
+        g.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(prevDraw));
+        if (prevScissor) g.glEnable(GL_SCISSOR_TEST);
+    }
+
+    void RestoreFpDepthUnitIfBound()
+    {
+        if (!g_state.fpDepthUnitDirty || !g_state.glLoaded || !g_state.gl.glActiveTexture)
+            return;
+        InternalGuard guard;
+        auto& g = g_state.gl;
+        GLint prevActive = GL_TEXTURE0;
+        g.glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActive);
+        g.glActiveTexture(static_cast<GLenum>(GL_TEXTURE0 + kFpDepthTexUnit));
+        g.glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(g_state.fpDepthSavedTex));
+        g.glActiveTexture(static_cast<GLenum>(prevActive));
+        g_state.fpDepthUnitDirty = false;
+        g_state.fpDepthSavedTex = 0;
+    }
+
+    void BindFpDepthUniforms(GLint samplerLoc, GLint hasLoc)
+    {
+        if (!g_state.glLoaded) return;
+        auto& g = g_state.gl;
+        const bool avail = g_state.fpDepthCapturedThisFrame && g_state.fpDepthTex != 0 &&
+                           samplerLoc >= 0 && g.glActiveTexture && g.glUniform1i;
+        if (avail)
+        {
+            InternalGuard guard;
+            GLint prevActive = GL_TEXTURE0;
+            g.glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActive);
+            g.glActiveTexture(static_cast<GLenum>(GL_TEXTURE0 + kFpDepthTexUnit));
+            if (!g_state.fpDepthUnitDirty)
+            {
+                g.glGetIntegerv(GL_TEXTURE_BINDING_2D, &g_state.fpDepthSavedTex);
+                g_state.fpDepthUnitDirty = true;
+            }
+            g.glBindTexture(GL_TEXTURE_2D, g_state.fpDepthTex);
+            g.glActiveTexture(static_cast<GLenum>(prevActive));
+            g.glUniform1i(samplerLoc, kFpDepthTexUnit);
+        }
+        else if (samplerLoc >= 0 && g.glUniform1i)
+        {
+            g.glUniform1i(samplerLoc, 0);
+        }
+        if (hasLoc >= 0 && g.glUniform1f)
+            g.glUniform1f(hasLoc, avail ? 1.0f : 0.0f);
     }
 
     // Upscales OpenMW's bound post-processing opaque depth (Unit_Depth = 2) and normals (Unit_Normals = 4)
@@ -554,7 +754,7 @@ namespace
     {
         static const FboClassification kNotMain{};
         if (fbo == 0 || fbo == g_state.hdrSceneFbo || fbo == g_state.uiOverlayFbo || fbo == g_state.sdrReadFbo ||
-            fbo == g_state.auxSrcFbo || fbo == g_state.auxDstFbo ||
+            fbo == g_state.auxSrcFbo || fbo == g_state.auxDstFbo || fbo == g_state.fpDepthFbo ||
             !g_state.glLoaded || !g_state.gl.glGetFramebufferAttachmentParameteriv)
             return kNotMain;
 
@@ -618,7 +818,7 @@ namespace
         GLint colorType = GL_NONE;
         GLint colorObj = 0;
         g.glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &colorType);
-        if (colorType == GL_TEXTURE)
+        if (colorType == GL_TEXTURE || colorType == GL_RENDERBUFFER)
             g.glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &colorObj);
 
         // Do not cache an FBO bound before OSG attaches its color/depth targets (e.g., right after F2
@@ -629,24 +829,42 @@ namespace
         // Exclude display-sized SkyRTT (OpenMW hardcodes GL_DEPTH24_STENCIL8 on SkyRTT while main reverse-Z uses float32 depth).
         const bool isDisplaySizedSkyRtt = (g_state.lastCam.valid && g_state.lastCam.depthInverted &&
                                            objType == GL_TEXTURE && depthInternalFmt == GL_DEPTH24_STENCIL8);
-        const bool isPrimaryOrDepth = (!isDisplaySizedSkyRtt &&
+        const bool isFirstPerson = (!isDisplaySizedSkyRtt &&
+                                    g_state.width > 0 &&
+                                    c.depthW == g_state.width &&
+                                    c.depthH == g_state.height &&
+                                    colorObj > 0 &&
+                                    ((c.samples <= 1 && objType == GL_RENDERBUFFER && colorType == GL_TEXTURE &&
+                                      g_state.sceneColorTextures.count(static_cast<GLuint>(colorObj)) > 0) ||
+                                     (c.samples > 1 && colorType == GL_RENDERBUFFER &&
+                                      static_cast<GLuint>(colorObj) == g_state.primaryColorRbo &&
+                                      objName > 0 && g_state.primaryDepthObj != 0 &&
+                                      static_cast<GLuint>(objName) != g_state.primaryDepthObj)));
+        const bool isPrimaryOrDepth = (!isFirstPerson &&
+                                       !isDisplaySizedSkyRtt &&
                                        g_state.width > 0 &&
                                        c.depthW == g_state.width &&
                                        c.depthH == g_state.height &&
                                        (objType == GL_TEXTURE || c.samples > 1));
-        if (isPrimaryOrDepth && colorType == GL_TEXTURE && colorObj > 0)
-            g_state.sceneColorTextures.insert(static_cast<GLuint>(colorObj));
-
-        const bool isFirstPerson = (!isPrimaryOrDepth &&
-                                    g_state.width > 0 &&
-                                    c.depthW == g_state.width &&
-                                    c.depthH == g_state.height &&
-                                    objType == GL_RENDERBUFFER &&
-                                    colorType == GL_TEXTURE &&
-                                    colorObj > 0 &&
-                                    g_state.sceneColorTextures.count(static_cast<GLuint>(colorObj)) > 0);
+        if (isPrimaryOrDepth)
+        {
+            if (colorType == GL_TEXTURE && colorObj > 0)
+            {
+                g_state.sceneColorTextures.insert(static_cast<GLuint>(colorObj));
+                g_state.pingPongColorTextures.insert(static_cast<GLuint>(colorObj));
+            }
+            else if (colorType == GL_RENDERBUFFER && colorObj > 0 && g_state.primaryColorRbo == 0)
+            {
+                g_state.primaryColorRbo = static_cast<GLuint>(colorObj);
+            }
+            if (objName > 0 && g_state.primaryDepthObj == 0)
+                g_state.primaryDepthObj = static_cast<GLuint>(objName);
+        }
 
         c.isMainScene = isPrimaryOrDepth || isFirstPerson;
+        c.isFirstPerson = isFirstPerson;
+        c.isPingPong = (!c.isMainScene && objType == GL_NONE && colorType == GL_TEXTURE && colorObj > 0 &&
+                        g_state.pingPongColorTextures.count(static_cast<GLuint>(colorObj)) > 0);
         auto [ins, _] = g_state.fboCache.emplace(fbo, c);
         return ins->second;
     }
@@ -656,12 +874,67 @@ namespace
         if (g_state.sawUpscalerShaderThisFrame || !g_state.glLoaded)
         {
             g_state.boundFboIsMainScene = false;
+            g_state.boundFboIsFirstPerson = false;
+            g_state.boundFboIsPingPong = false;
+            g_state.boundDrawFbo = 0;
             return false;
         }
         GLint drawFbo = 0;
         g_state.gl.glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo);
-        g_state.boundFboIsMainScene = ClassifyBoundDrawFbo(static_cast<GLuint>(drawFbo)).isMainScene;
+        g_state.boundDrawFbo = static_cast<GLuint>(drawFbo);
+        const FboClassification cls = ClassifyBoundDrawFbo(g_state.boundDrawFbo);
+        g_state.boundFboIsMainScene = cls.isMainScene;
+        g_state.boundFboIsFirstPerson = cls.isFirstPerson;
+        g_state.boundFboIsPingPong  = cls.isPingPong;
         return g_state.boundFboIsMainScene;
+    }
+
+    bool WantPreUpPostScaledViewport(uint64_t pipelineHandle)
+    {
+        return g_state.upscalerActiveThisFrame &&
+               !g_state.sawUpscalerShaderThisFrame &&
+               g_state.boundFboIsPingPong &&
+               g_state.specialPipelines.count(pipelineHandle) == 0 &&
+               g_state.scenePrograms.count(pipelineHandle) == 0 &&
+               g_state.luminancePrograms.count(pipelineHandle) == 0;
+    }
+
+    void RecordBoundPingPongUnits()
+    {
+        if (g_state.pingPongColorTextures.size() >= 8) return;
+        if (!g_state.glLoaded || !g_state.gl.glActiveTexture || !g_state.gl.glGetIntegerv ||
+            g_state.width <= 0 || g_state.height <= 0) return;
+        InternalGuard guard;
+        auto& g = g_state.gl;
+        GLint prevActive = GL_TEXTURE0;
+        g.glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActive);
+        bool added = false;
+        for (int u = 0; u < 2; ++u)
+        {
+            const GLenum unit = static_cast<GLenum>(GL_TEXTURE0 + u);
+            g.glActiveTexture(unit);
+            GLint texId = 0;
+            g.glGetIntegerv(GL_TEXTURE_BINDING_2D, &texId);
+            if (texId > 0)
+            {
+                bool sizeOk = true;
+                if (g.glGetTexLevelParameteriv)
+                {
+                    GLint tw = 0, th = 0;
+                    g.glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &tw);
+                    g.glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &th);
+                    sizeOk = (tw == g_state.width && th == g_state.height);
+                }
+                if (sizeOk && g_state.pingPongColorTextures.insert(static_cast<GLuint>(texId)).second)
+                    added = true;
+            }
+        }
+        g.glActiveTexture(static_cast<GLenum>(prevActive));
+        if (added)
+        {
+            g_state.fboCache.clear();
+            RefreshBoundFboIsMainScene();
+        }
     }
 
     void ApplyScaledViewport(int w, int h)
@@ -693,6 +966,14 @@ namespace
         g_state.gl.glGetIntegerv(GL_CURRENT_PROGRAM, &curProg);
         if (static_cast<GLuint>(curProg) != targetProg) return;
 
+        if (it->second.sceneUvScaleLoc >= 0 && g_state.gl.glUniform2f)
+        {
+            const bool active = g_state.upscalerActiveThisFrame && g_state.width > 0 && g_state.height > 0;
+            g_state.gl.glUniform2f(
+                it->second.sceneUvScaleLoc,
+                active ? (static_cast<float>(g_state.renderW) / static_cast<float>(g_state.width)) : 1.0f,
+                active ? (static_cast<float>(g_state.renderH) / static_cast<float>(g_state.height)) : 1.0f);
+        }
         if (scaled)
         {
             if (it->second.jitterLoc >= 0 && g_state.gl.glUniform2f)
@@ -704,6 +985,8 @@ namespace
                     static_cast<float>(g_state.renderH) / static_cast<float>(g_state.height));
             if (it->second.mipBiasLoc >= 0 && g_state.gl.glUniform1f)
                 g_state.gl.glUniform1f(it->second.mipBiasLoc, g_state.mipLodBias);
+            if (it->second.exactMipBiasLoc >= 0 && g_state.gl.glUniform1f)
+                g_state.gl.glUniform1f(it->second.exactMipBiasLoc, g_state.exactMipLodBias);
         }
         else
         {
@@ -713,6 +996,8 @@ namespace
                 g_state.gl.glUniform2f(it->second.uvScaleLoc, 1.0f, 1.0f);
             if (it->second.mipBiasLoc >= 0 && g_state.gl.glUniform1f)
                 g_state.gl.glUniform1f(it->second.mipBiasLoc, 0.0f);
+            if (it->second.exactMipBiasLoc >= 0 && g_state.gl.glUniform1f)
+                g_state.gl.glUniform1f(it->second.exactMipBiasLoc, 0.0f);
         }
     }
 
@@ -920,7 +1205,10 @@ namespace
             g_state.jitterNdcY = -2.0f * g_state.jitterPxY / static_cast<float>(g_state.renderH);
 
             const float scale = static_cast<float>(g_state.renderW) / static_cast<float>(g_state.width);
-            g_state.mipLodBias = std::clamp(std::log2(scale) + g_state.activeUpSettings.mipBiasOffset, -3.5f, 0.0f);
+            const float exactBias = std::clamp(std::log2(scale), -3.5f, 0.0f);
+            const float extraWeight = std::clamp((1.0f - scale) * 4.0f, 0.0f, 1.0f);
+            g_state.exactMipLodBias = exactBias;
+            g_state.mipLodBias = std::clamp(exactBias + g_state.activeUpSettings.mipBiasOffset * extraWeight, -3.5f, 0.0f);
         }
         else
         {
@@ -931,6 +1219,7 @@ namespace
             g_state.jitterNdcX = 0.0f;
             g_state.jitterNdcY = 0.0f;
             g_state.mipLodBias = 0.0f;
+            g_state.exactMipLodBias = 0.0f;
         }
     }
 
@@ -1170,6 +1459,8 @@ namespace
         g_state.appVpH = g_state.height;
         g_state.fboCache.clear();
         g_state.sceneColorTextures.clear();
+        g_state.pingPongColorTextures.clear();
+        g_state.sawUpscalerShaderLastFrame = false;
         omwhdr::fullscreen_guard::Update(hwnd, g_state.userHdrEnabled);
         g_state.displayHdrActive = omwfg::D3D12StreamlinePresenter::IsDisplayHdrActive(hwnd);
         if (g_state.presenter.IsInitialized() && g_state.width >= 160 && g_state.height >= 120)
@@ -1183,6 +1474,8 @@ namespace
         if (swapchain->get_device()->get_api() != reshade::api::device_api::opengl) return;
         g_state.fboCache.clear();
         g_state.sceneColorTextures.clear();
+        g_state.pingPongColorTextures.clear();
+        g_state.sawUpscalerShaderLastFrame = false;
         if (!resize)
         {
             DestroyReshadeEffectTarget(swapchain->get_device());
@@ -1191,6 +1484,23 @@ namespace
             g_state.virtualFboActive = false;
             g_state.logicalBackbufferBound = false;
             omwhdr::fullscreen_guard::Shutdown();
+        }
+    }
+
+    void OnDestroyResource(reshade::api::device* device, reshade::api::resource resource)
+    {
+        if (device->get_api() != reshade::api::device_api::opengl) return;
+        constexpr uint64_t kGlTextureGeneric = 0x1702ull; // GL_TEXTURE (non-DSA ReShade GL handles)
+        const uint64_t objType = resource.handle >> 40;
+        if (objType == static_cast<uint64_t>(GL_TEXTURE_2D) || objType == kGlTextureGeneric)
+        {
+            const GLuint id = static_cast<GLuint>(resource.handle & 0xFFFFFFFFu);
+            if (id != 0)
+            {
+                g_state.sceneColorTextures.erase(id);
+                if (g_state.pingPongColorTextures.erase(id) > 0)
+                    g_state.fboCache.clear();
+            }
         }
     }
 
@@ -1290,6 +1600,11 @@ namespace
                     cur = std::move(next);
                     changed = true;
                 }
+                if (omwup::PatchPreUpscalerPostShader(currentView(), next))
+                {
+                    cur = std::move(next);
+                    changed = true;
+                }
             }
 
             if (!changed) continue;
@@ -1358,6 +1673,13 @@ namespace
             {
                 g_state.upDepthPipelines.insert(pipeline.handle);
                 g_state.specialPipelines.insert(pipeline.handle);
+                if (prog && g_state.glLoaded && g_state.gl.glGetUniformLocation)
+                {
+                    FpDepthUniforms du{};
+                    du.fpDepthSamplerLoc = g_state.gl.glGetUniformLocation(prog, "omwUpFpDepth");
+                    du.hasFpDepthLoc     = g_state.gl.glGetUniformLocation(prog, "omwUpHasFpDepth");
+                    g_state.depthPrograms[pipeline.handle] = du;
+                }
             }
             if (src.find(omwup::kMarkerUpMvec) != std::string_view::npos)
             {
@@ -1366,8 +1688,12 @@ namespace
                 if (prog && g_state.glLoaded && g_state.gl.glGetUniformLocation)
                 {
                     MvecUniforms mu{};
-                    mu.renderResLoc = g_state.gl.glGetUniformLocation(prog, "omwUpRenderRes");
-                    mu.jitterNdcLoc = g_state.gl.glGetUniformLocation(prog, "omwUpJitterNdc");
+                    mu.renderResLoc      = g_state.gl.glGetUniformLocation(prog, "omwUpRenderRes");
+                    mu.jitterNdcLoc      = g_state.gl.glGetUniformLocation(prog, "omwUpJitterNdc");
+                    mu.fpDepthSamplerLoc = g_state.gl.glGetUniformLocation(prog, "omwUpFpDepth");
+                    mu.hasFpDepthLoc     = g_state.gl.glGetUniformLocation(prog, "omwUpHasFpDepth");
+                    mu.objMvSamplerLoc   = g_state.gl.glGetUniformLocation(prog, "omwUpObjMv");
+                    mu.hasObjMvLoc       = g_state.gl.glGetUniformLocation(prog, "omwUpHasObjMv");
                     g_state.mvecPrograms[pipeline.handle] = mu;
                 }
             }
@@ -1387,12 +1713,21 @@ namespace
             if (sLoc >= 0) g_state.starUniformLoc[pipeline.handle] = sLoc;
 
             SceneUniforms su{};
-            su.jitterLoc  = g_state.gl.glGetUniformLocation(prog, "omwUpscaleJitter");
-            su.uvScaleLoc = g_state.gl.glGetUniformLocation(prog, "omwUpscaleUvScale");
-            su.mipBiasLoc = g_state.gl.glGetUniformLocation(prog, "omwUpscaleMipBias");
-            if (su.jitterLoc < 0 && su.mipBiasLoc < 0 && su.uvScaleLoc >= 0)
+            su.jitterLoc       = g_state.gl.glGetUniformLocation(prog, "omwUpscaleJitter");
+            su.uvScaleLoc      = g_state.gl.glGetUniformLocation(prog, "omwUpscaleUvScale");
+            su.sceneUvScaleLoc = g_state.gl.glGetUniformLocation(prog, "omwUpscaleSceneUvScale");
+            su.mipBiasLoc      = g_state.gl.glGetUniformLocation(prog, "omwUpscaleMipBias");
+            su.exactMipBiasLoc = g_state.gl.glGetUniformLocation(prog, "omwUpscaleExactMipBias");
+            const GLint preUpLoc = g_state.gl.glGetUniformLocation(prog, "omwPreUpUvScale");
+            if (preUpLoc >= 0)
+                g_state.preUpPostPrograms[pipeline.handle] = preUpLoc;
+            else
+                g_state.preUpPostPrograms.erase(pipeline.handle);
+            if (su.jitterLoc < 0 && su.mipBiasLoc < 0 && su.exactMipBiasLoc < 0 &&
+                su.sceneUvScaleLoc < 0 && su.uvScaleLoc >= 0)
                 g_state.luminancePrograms[pipeline.handle] = su.uvScaleLoc;
-            else if (su.jitterLoc >= 0 || su.uvScaleLoc >= 0 || su.mipBiasLoc >= 0)
+            else if (su.jitterLoc >= 0 || su.uvScaleLoc >= 0 || su.sceneUvScaleLoc >= 0 ||
+                     su.mipBiasLoc >= 0 || su.exactMipBiasLoc >= 0)
                 g_state.scenePrograms[pipeline.handle] = su;
         }
     }
@@ -1407,7 +1742,9 @@ namespace
 
         g_state.scenePrograms.erase(pipeline.handle);
         g_state.luminancePrograms.erase(pipeline.handle);
+        g_state.preUpPostPrograms.erase(pipeline.handle);
         g_state.mvecPrograms.erase(pipeline.handle);
+        g_state.depthPrograms.erase(pipeline.handle);
         g_state.specialPipelines.erase(pipeline.handle);
         g_state.upMetaPipelines.erase(pipeline.handle);
         g_state.upColorPipelines.erase(pipeline.handle);
@@ -1448,6 +1785,15 @@ namespace
                         ? (static_cast<float>(g_state.renderH) / static_cast<float>(g_state.height)) : 1.0f;
                     g_state.gl.glUniform2f(lumIt->second, sx, sy);
                 }
+                if (auto preIt = g_state.preUpPostPrograms.find(pipeline.handle);
+                    preIt != g_state.preUpPostPrograms.end() && g_state.gl.glUniform2f)
+                {
+                    const bool preUp = g_state.upscalerActiveThisFrame && !g_state.sawUpscalerShaderThisFrame &&
+                                       g_state.width > 0 && g_state.height > 0;
+                    const float sx = preUp ? (static_cast<float>(g_state.renderW) / static_cast<float>(g_state.width)) : 1.0f;
+                    const float sy = preUp ? (static_cast<float>(g_state.renderH) / static_cast<float>(g_state.height)) : 1.0f;
+                    g_state.gl.glUniform2f(preIt->second, sx, sy);
+                }
             }
         }
     }
@@ -1465,10 +1811,11 @@ namespace
 
         if (g_state.upscalerActiveThisFrame &&
             g_state.appVpX == 0 && g_state.appVpY == 0 &&
-            g_state.appVpW == g_state.width && g_state.appVpH == g_state.height &&
-            RefreshBoundFboIsMainScene())
+            g_state.appVpW == g_state.width && g_state.appVpH == g_state.height)
         {
-            ApplyScaledViewport(g_state.renderW, g_state.renderH);
+            const bool isMain = RefreshBoundFboIsMainScene();
+            if (isMain || WantPreUpPostScaledViewport(g_state.currentPipeline))
+                ApplyScaledViewport(g_state.renderW, g_state.renderH);
         }
     }
 
@@ -1507,12 +1854,12 @@ namespace
         if (IsCompilingDisplayList()) return;
 
         const bool isMainScene = RefreshBoundFboIsMainScene();
-        if (g_state.upscalerActiveThisFrame && isMainScene)
+        if ((g_state.upscalerActiveThisFrame && isMainScene) || WantPreUpPostScaledViewport(g_state.currentPipeline))
         {
             ApplyScaledViewport(g_state.renderW, g_state.renderH);
-            UploadSceneUniforms(g_state.currentPipeline, true);
+            UploadSceneUniforms(g_state.currentPipeline, isMainScene);
         }
-        else if (g_state.needFullViewportRestore && isMainScene)
+        else if (g_state.needFullViewportRestore && (isMainScene || g_state.boundFboIsPingPong))
         {
             if (g_state.gl.glViewport && g_state.width > 0 && g_state.height > 0)
             {
@@ -1535,10 +1882,21 @@ namespace
         if (g_state.inInternalCall || !g_state.glLoaded) return false;
         const uint64_t p = g_state.currentPipeline;
 
-        // Fast path for normal 3D scene draws (no GL queries needed).
+        // Fast path for normal 3D scene & post-FX draws.
         if (!g_state.uiOverlayActive && !g_state.logicalBackbufferBound && g_state.specialPipelines.count(p) == 0)
         {
-            const bool wantScaled = g_state.upscalerActiveThisFrame && g_state.boundFboIsMainScene;
+            if (g_state.boundFboIsFirstPerson && g_state.boundDrawFbo != 0)
+            {
+                g_state.firstPersonFbo = g_state.boundDrawFbo;
+                g_state.firstPersonDrewThisFrame = true;
+            }
+            if (g_state.pingPongColorTextures.size() < 8 && !g_state.sawUpscalerShaderThisFrame &&
+                g_state.preUpPostPrograms.count(p) > 0)
+            {
+                RecordBoundPingPongUnits();
+            }
+            const bool wantScaled = (g_state.upscalerActiveThisFrame && g_state.boundFboIsMainScene) ||
+                                    WantPreUpPostScaledViewport(p);
             if (wantScaled == g_state.viewportCurrentlyScaled && !g_state.needFullViewportRestore)
                 return false;
 
@@ -1551,7 +1909,7 @@ namespace
 
             if (wantScaled)
                 ApplyScaledViewport(g_state.renderW, g_state.renderH);
-            else if (g_state.needFullViewportRestore && g_state.boundFboIsMainScene)
+            else if (g_state.needFullViewportRestore && (g_state.boundFboIsMainScene || g_state.boundFboIsPingPong))
             {
                 InternalGuard guard;
                 g_state.gl.glViewport(0, 0, g_state.width, g_state.height);
@@ -1562,7 +1920,7 @@ namespace
             {
                 RestoreAppViewportIfScaled();
             }
-            UploadSceneUniforms(p, wantScaled);
+            UploadSceneUniforms(p, g_state.upscalerActiveThisFrame && g_state.boundFboIsMainScene);
             return false;
         }
 
@@ -1573,6 +1931,8 @@ namespace
             g_state.sawUpscalerShaderThisFrame = true;
             g_state.upMetaRanThisFrame = true;
             g_state.boundFboIsMainScene = false;
+            g_state.boundFboIsFirstPerson = false;
+            g_state.boundFboIsPingPong = false;
             CaptureBoundColorAttachment(g_state.upMetaTex, &g_state.upMetaTexWidth);
             return false;
         }
@@ -1580,6 +1940,7 @@ namespace
         {
             if (g_state.upMetaRanThisFrame && !g_state.upMetaPboPending)
                 KickMetaPboReadback();
+            RecordBoundPingPongUnits();
             CaptureBoundColorAttachment(g_state.upColorTex);
             if (g_state.upscalerActiveThisFrame)
                 ApplyScaledViewport(g_state.renderW, g_state.renderH);
@@ -1589,6 +1950,9 @@ namespace
         }
         if (g_state.upDepthPipelines.count(p))
         {
+            CaptureFirstPersonDepth();
+            if (auto it = g_state.depthPrograms.find(p); it != g_state.depthPrograms.end())
+                BindFpDepthUniforms(it->second.fpDepthSamplerLoc, it->second.hasFpDepthLoc);
             CaptureBoundColorAttachment(g_state.upDepthTex);
             if (g_state.upscalerActiveThisFrame)
                 ApplyScaledViewport(g_state.renderW, g_state.renderH);
@@ -1599,12 +1963,20 @@ namespace
         if (g_state.upMvecPipelines.count(p))
         {
             CaptureBoundColorAttachment(g_state.upMvecTex);
-            if (auto it = g_state.mvecPrograms.find(p); it != g_state.mvecPrograms.end() && g_state.gl.glUniform2f)
+            if (auto it = g_state.mvecPrograms.find(p); it != g_state.mvecPrograms.end())
             {
-                if (it->second.renderResLoc >= 0)
-                    g_state.gl.glUniform2f(it->second.renderResLoc, static_cast<float>(g_state.renderW), static_cast<float>(g_state.renderH));
-                if (it->second.jitterNdcLoc >= 0)
-                    g_state.gl.glUniform2f(it->second.jitterNdcLoc, g_state.jitterNdcX, g_state.jitterNdcY);
+                BindFpDepthUniforms(it->second.fpDepthSamplerLoc, it->second.hasFpDepthLoc);
+                if (it->second.objMvSamplerLoc >= 0 && g_state.gl.glUniform1i)
+                    g_state.gl.glUniform1i(it->second.objMvSamplerLoc, 0);
+                if (it->second.hasObjMvLoc >= 0 && g_state.gl.glUniform1f)
+                    g_state.gl.glUniform1f(it->second.hasObjMvLoc, 0.0f);
+                if (g_state.gl.glUniform2f)
+                {
+                    if (it->second.renderResLoc >= 0)
+                        g_state.gl.glUniform2f(it->second.renderResLoc, static_cast<float>(g_state.renderW), static_cast<float>(g_state.renderH));
+                    if (it->second.jitterNdcLoc >= 0)
+                        g_state.gl.glUniform2f(it->second.jitterNdcLoc, g_state.jitterNdcX, g_state.jitterNdcY);
+                }
             }
             if (g_state.upscalerActiveThisFrame)
                 ApplyScaledViewport(g_state.renderW, g_state.renderH);
@@ -1614,6 +1986,7 @@ namespace
         }
         if (g_state.upOutputPipelines.count(p))
         {
+            RestoreFpDepthUnitIfBound();
             if (g_state.gl.glViewport && g_state.width > 0 && g_state.height > 0)
             {
                 InternalGuard guard;
@@ -1622,6 +1995,19 @@ namespace
             }
             g_state.sawUpscalerShaderThisFrame = true;
             g_state.boundFboIsMainScene = false;
+            g_state.boundFboIsPingPong = false;
+            if (g_state.sawTrueHdrThisFrame && !g_state.warnedTrueHdrOrder)
+            {
+                g_state.warnedTrueHdrOrder = true;
+                omwhdr::LogWarn("[DLSS/FSR] WARNING: true_hdr.omwfx ran BEFORE omw_dlss_fsr! Move true_hdr to the bottom of your F2 shader list.");
+            }
+            if (!g_state.logicalBackbufferBound)
+            {
+                GLuint outTex = 0;
+                CaptureBoundColorAttachment(outTex);
+                if (outTex > 0 && g_state.pingPongColorTextures.insert(outTex).second)
+                    g_state.fboCache.clear();
+            }
 
             const omwfg::UpscalerSettings thisFrameSettings = g_state.activeUpSettings;
             const UnifiedMetaData meta = ReadUnifiedMeta();
@@ -1657,7 +2043,7 @@ namespace
                 {
                     runSettings.backend = omwfg::UpscalerBackend::Off;
                 }
-                runSettings.linearHdr = thisFrameSettings.linearHdr;
+                // Keep runSettings.linearHdr from Frame N's meta so it matches up_color (zero 1-frame flash).
 
                 InternalGuard guard;
                 const bool upOk = g_state.presenter.ExecuteUpscale(
@@ -2016,6 +2402,14 @@ namespace
         g_state.upMetaRanThisFrame = false;
         g_state.upMetaPboPending = false;
         g_state.boundFboIsMainScene = false;
+        g_state.boundFboIsFirstPerson = false;
+        g_state.boundFboIsPingPong = false;
+        g_state.boundDrawFbo = 0;
+        g_state.primaryDepthObj = 0;
+        g_state.primaryColorRbo = 0;
+        g_state.firstPersonFbo = 0;
+        g_state.firstPersonDrewThisFrame = false;
+        g_state.fpDepthCapturedThisFrame = false;
         g_state.fboCache.clear();
         g_state.sceneColorTextures.clear();
 
@@ -2066,6 +2460,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID)
         reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
         reshade::register_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
         reshade::register_event<reshade::addon_event::create_resource>(OnCreateResource);
+        reshade::register_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
         reshade::register_event<reshade::addon_event::create_pipeline>(OnCreatePipeline);
         reshade::register_event<reshade::addon_event::init_pipeline>(OnInitPipeline);
         reshade::register_event<reshade::addon_event::destroy_pipeline>(OnDestroyPipeline);
