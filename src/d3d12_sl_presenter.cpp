@@ -2093,6 +2093,8 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
         }
 
         m_initialized = false;
+        m_curFrameToken = nullptr;
+        m_simEndedThisFrame = false;
         m_appliedFgValid = false;
         m_appliedReflexMode = -1;
         m_appliedDlssSrMode = -1;
@@ -2444,24 +2446,12 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
 
         if (activeBackend == UpscalerBackend::DlssSr && m_dlssSrSupported && g_sl.evaluateFeature)
         {
-            sl::FrameToken* frameToken = static_cast<sl::FrameToken*>(m_curFrameToken);
-            if (!frameToken && g_sl.getNewFrameToken)
+            sl::FrameToken* frameToken = static_cast<sl::FrameToken*>(BeginNextStreamlineFrame());
+            if (frameToken && m_activeBackend == 1 && !m_simEndedThisFrame && g_sl.pclSetMarker)
             {
-                const uint32_t thisFrame = ++m_frameIndex;
-                if (g_sl.getNewFrameToken(frameToken, &thisFrame) == sl::Result::eOk && frameToken)
-                {
-                    m_curFrameToken = frameToken;
-                    if (m_activeBackend == 1)
-                    {
-                        if (g_sl.reflexSleep) g_sl.reflexSleep(*frameToken);
-                        if (g_sl.pclSetMarker)
-                        {
-                            g_sl.pclSetMarker(sl::PCLMarker::eSimulationStart, *frameToken);
-                            g_sl.pclSetMarker(sl::PCLMarker::eSimulationEnd, *frameToken);
-                            g_sl.pclSetMarker(sl::PCLMarker::eRenderSubmitStart, *frameToken);
-                        }
-                    }
-                }
+                g_sl.pclSetMarker(sl::PCLMarker::eSimulationEnd, *frameToken);
+                g_sl.pclSetMarker(sl::PCLMarker::eRenderSubmitStart, *frameToken);
+                m_simEndedThisFrame = true;
             }
 
             sl::ViewportHandle viewport(0);
@@ -2803,11 +2793,12 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
         if (!m_initialized || !m_proxySwapChain || !glSceneTex)
         {
             m_curFrameToken = nullptr;
+            m_simEndedThisFrame = false;
             m_upRanThisFrame = false;
             return false;
         }
 
-        // Capture & auto-reset per-frame upscaler handoff state on exit
+        // Capture & auto-reset per-frame upscaler handoff state on early exit
         const bool upActiveThisFrame = m_upRanThisFrame;
         const uint32_t upSlot = m_lastUpSlot;
         const int fgDepthW = upActiveThisFrame ? m_lastUpRenderW : m_width;
@@ -2821,9 +2812,11 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
         struct FrameHandoffReset
         {
             void*& tok;
+            bool& simEnded;
             bool& ran;
-            ~FrameHandoffReset() { tok = nullptr; ran = false; }
-        } handoffReset{ m_curFrameToken, m_upRanThisFrame };
+            bool armed = true;
+            ~FrameHandoffReset() { if (armed) { tok = nullptr; simEnded = false; ran = false; } }
+        } handoffReset{ m_curFrameToken, m_simEndedThisFrame, m_upRanThisFrame };
 
         // Keep child window sized to parent client area without blocking parent thread
         RECT rc{};
@@ -2903,26 +2896,17 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
             }
         }
 
-        // 2. Streamline frame token + Reflex markers (reuses token created by DLSS-SR in ExecuteUpscale).
-        sl::FrameToken* frameToken = static_cast<sl::FrameToken*>(m_curFrameToken);
-        const bool constantsAlreadySetByDlssSr = (frameToken != nullptr);
+        // 2. Streamline frame token + Reflex markers (reuses token opened at true frame start).
+        const bool constantsAlreadySetByDlssSr = upActiveThisFrame && (m_lastUpBackend == UpscalerBackend::DlssSr) && (m_curFrameToken != nullptr);
+        sl::FrameToken* frameToken = static_cast<sl::FrameToken*>(BeginNextStreamlineFrame());
         sl::ViewportHandle viewport(0);
-        uint32_t thisFrame = m_frameIndex;
+        const uint32_t thisFrame = m_frameIndex;
 
-        if (!frameToken && m_slInitialized && g_sl.getNewFrameToken)
+        if (frameToken && m_activeBackend == 1 && !m_simEndedThisFrame && g_sl.pclSetMarker)
         {
-            thisFrame = ++m_frameIndex;
-            g_sl.getNewFrameToken(frameToken, &thisFrame);
-            if (frameToken && m_activeBackend == 1)
-            {
-                if (g_sl.reflexSleep) g_sl.reflexSleep(*frameToken);
-                if (g_sl.pclSetMarker)
-                {
-                    g_sl.pclSetMarker(sl::PCLMarker::eSimulationStart, *frameToken);
-                    g_sl.pclSetMarker(sl::PCLMarker::eSimulationEnd, *frameToken);
-                    g_sl.pclSetMarker(sl::PCLMarker::eRenderSubmitStart, *frameToken);
-                }
-            }
+            g_sl.pclSetMarker(sl::PCLMarker::eSimulationEnd, *frameToken);
+            g_sl.pclSetMarker(sl::PCLMarker::eRenderSubmitStart, *frameToken);
+            m_simEndedThisFrame = true;
         }
 
         // 4. Record D3D12 HDR10 composite pass (Backbuffer + HUDless HDR10 + UI Alpha)
@@ -3363,6 +3347,39 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
             }
         }
 
+        // Finish current frame cleanly and open the NEXT frame's Streamline token + slReflexSleep()
+        // at true frame start (immediately after Present returns, BEFORE OpenMW reads input & simulates).
+        handoffReset.armed = false;
+        m_curFrameToken = nullptr;
+        m_simEndedThisFrame = false;
+        m_upRanThisFrame = false;
+        if (SUCCEEDED(hr) && m_activeBackend == 1 && m_slInitialized)
+            BeginNextStreamlineFrame();
+
         return SUCCEEDED(hr);
+    }
+
+    void* D3D12StreamlinePresenter::BeginNextStreamlineFrame()
+    {
+        if (m_curFrameToken)
+            return m_curFrameToken;
+        if (!m_slInitialized || !g_sl.getNewFrameToken)
+            return nullptr;
+
+        sl::FrameToken* tok = nullptr;
+        const uint32_t nextFrame = ++m_frameIndex;
+        if (g_sl.getNewFrameToken(tok, &nextFrame) != sl::Result::eOk || !tok)
+            return nullptr;
+
+        m_curFrameToken = tok;
+        m_simEndedThisFrame = false;
+        if (m_activeBackend == 1)
+        {
+            if (g_sl.reflexSleep)
+                g_sl.reflexSleep(*tok);
+            if (g_sl.pclSetMarker)
+                g_sl.pclSetMarker(sl::PCLMarker::eSimulationStart, *tok);
+        }
+        return tok;
     }
 }

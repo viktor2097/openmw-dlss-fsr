@@ -84,6 +84,7 @@ namespace
     using PFNGLDISABLEVERTEXATTRIBARRAYPROC = void(APIENTRY*)(GLuint);
     using PFNGLGETATTRIBLOCATIONPROC = GLint(APIENTRY*)(GLuint, const GLchar*);
     using PFNGLUNIFORMMATRIX4FVPROC = void(APIENTRY*)(GLint, GLsizei, GLboolean, const GLfloat*);
+    using PFN_wglSwapIntervalEXT = BOOL(WINAPI*)(int);
     using PFN_SwapBuffers = BOOL(WINAPI*)(HDC);
 
     // Core System32\opengl32.dll function pointer types for hooked exports
@@ -214,6 +215,7 @@ namespace
         PFNGLUNIFORMMATRIX4FVPROC glUniformMatrix4fv = nullptr;
         PFN_glGetTexParameteriv glGetTexParameteriv = nullptr;
         PFN_wglGetCurrentContext wglGetCurrentContext = nullptr;
+        PFN_wglSwapIntervalEXT wglSwapIntervalEXT = nullptr;
         PFN_SwapBuffers realSwapBuffers = nullptr;
     };
 
@@ -222,6 +224,7 @@ namespace
         HMODULE sysGl = nullptr;
         bool isOpenMw = false;
         bool glLoaded = false;
+        bool glSwapIntervalDisabled = false;
         bool iatHooked = false;
         HGLRC mainContext = nullptr;
 
@@ -633,15 +636,20 @@ namespace
         return false;
     }
 
-    void OnFramePresent(HDC hdc);
+    bool OnFramePresent(HDC hdc);
 
     BOOL WINAPI Hook_SwapBuffers(HDC hdc)
     {
         if (g_state.isOpenMw && !t_inSwap)
         {
             t_inSwap = true;
-            OnFramePresent(hdc);
-            BOOL res = g_state.ext.realSwapBuffers ? g_state.ext.realSwapBuffers(hdc) : TRUE;
+            const bool d3dPresented = OnFramePresent(hdc);
+            // When our Flip-Model D3D12 child swapchain presented this frame, skip OpenGL's
+            // hidden underlying SwapBuffers so DWM/G-Sync only sees one swapchain (locks iFlip=1
+            // and prevents double-VSync half-rate stalls even if in-game VSync is left on).
+            BOOL res = TRUE;
+            if (!d3dPresented)
+                res = g_state.ext.realSwapBuffers ? g_state.ext.realSwapBuffers(hdc) : TRUE;
             t_inSwap = false;
             return res;
         }
@@ -2011,10 +2019,10 @@ namespace
         return false;
     }
 
-    void OnFramePresent(HDC hdc)
+    bool OnFramePresent(HDC hdc)
     {
         EnsureGlProcsLoaded();
-        if (!g_state.glLoaded) return;
+        if (!g_state.glLoaded) return false;
         RestoreAppViewportIfScaled();
         ++g_state.frameCounter;
 
@@ -2076,9 +2084,10 @@ namespace
         if (hwnd && w >= 160 && h >= 120)
             presenterReady = g_state.presenter.EnsureInitialized(hwnd, w, h, g_state.gl, g_state.pluginDir, desiredBackend);
 
+        bool presented = false;
         if (presenterReady && g_state.virtualFboActive && EnsureVirtualFbos(w, h) && !g_state.virtualFboNeedsRender)
         {
-            const bool presented = g_state.presenter.PresentFrame(
+            presented = g_state.presenter.PresentFrame(
                 g_state.gl,
                 g_state.hdrSceneTex,
                 g_state.uiOverlayTex,
@@ -2096,6 +2105,14 @@ namespace
             if (presented)
             {
                 g_state.presenter.SetVisible(true);
+                if (!g_state.glSwapIntervalDisabled)
+                {
+                    if (!g_state.ext.wglSwapIntervalEXT && g_state.gl.wglGetProcAddress)
+                        g_state.ext.wglSwapIntervalEXT = reinterpret_cast<PFN_wglSwapIntervalEXT>(g_state.gl.wglGetProcAddress("wglSwapIntervalEXT"));
+                    if (g_state.ext.wglSwapIntervalEXT)
+                        g_state.ext.wglSwapIntervalEXT(0);
+                    g_state.glSwapIntervalDisabled = true;
+                }
 
                 ++g_state.statsBaseFrames;
                 auto now = Clock::now();
@@ -2127,8 +2144,9 @@ namespace
             }
         }
 
-        // Copy clean tone-mapped SDR frame to FBO 0 for thumbnails, F12 screenshots, and window capture
-        if (presenterReady && g_state.virtualFboActive && !g_state.virtualFboNeedsRender && g_state.gl.glBlitFramebuffer)
+        // Only blit back to FBO 0 when our D3D12 swapchain did NOT present this frame
+        // (avoids a wasted 4K copy every frame while D3D12 owns the visible swapchain).
+        if (!presented && presenterReady && g_state.virtualFboActive && !g_state.virtualFboNeedsRender && g_state.gl.glBlitFramebuffer)
         {
             InternalGuard guard;
             auto& g = g_state.gl;
@@ -2194,6 +2212,7 @@ namespace
         }
 
         PrepareNextUpscalerFrame();
+        return presented;
     }
 
     // ---- Extension Hooks (returned by Hook_wglGetProcAddress ONLY for OpenMW) ----
@@ -2772,6 +2791,14 @@ namespace
         FinishObjMvDraw(prep);
     }
 
+    BOOL WINAPI Hook_wglSwapIntervalEXT(int interval)
+    {
+        // Force swap interval 0 on the hidden OpenGL context so OpenMW's in-game VSync
+        // never fights our D3D12 Flip-Model swapchain / NVIDIA App VSync / G-Sync.
+        (void)interval;
+        return g_state.ext.wglSwapIntervalEXT ? g_state.ext.wglSwapIntervalEXT(0) : TRUE;
+    }
+
     PROC LookupHookedExtProc(const char* name, PROC realProc)
     {
         if (!name || !realProc) return nullptr;
@@ -2781,6 +2808,7 @@ namespace
                 realSlot = reinterpret_cast<std::remove_reference_t<decltype(realSlot)>>(realProc);
             return hookFn;
         };
+        if (PROC p = match("wglSwapIntervalEXT",                  g_state.ext.wglSwapIntervalEXT,                  reinterpret_cast<PROC>(&Hook_wglSwapIntervalEXT))) return p;
         if (PROC p = match("glTexStorage2D",                      g_state.ext.glTexStorage2D,                      reinterpret_cast<PROC>(&Hook_glTexStorage2D))) return p;
         if (PROC p = match("glRenderbufferStorage",               g_state.gl.glRenderbufferStorage,                reinterpret_cast<PROC>(&Hook_glRenderbufferStorage))) return p;
         if (PROC p = match("glRenderbufferStorageEXT",            g_state.gl.glRenderbufferStorage,                reinterpret_cast<PROC>(&Hook_glRenderbufferStorage))) return p;
@@ -2906,9 +2934,13 @@ extern "C"
         if (g_state.isOpenMw && !t_inSwap)
         {
             t_inSwap = true;
-            OnFramePresent(hdc);
-            auto realFn = RealCore<PFN_wglSwapBuffers>(kSlot_wglSwapBuffers);
-            BOOL res = realFn ? realFn(hdc) : FALSE;
+            const bool d3dPresented = OnFramePresent(hdc);
+            BOOL res = TRUE;
+            if (!d3dPresented)
+            {
+                auto realFn = RealCore<PFN_wglSwapBuffers>(kSlot_wglSwapBuffers);
+                res = realFn ? realFn(hdc) : FALSE;
+            }
             t_inSwap = false;
             return res;
         }

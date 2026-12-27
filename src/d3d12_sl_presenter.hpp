@@ -244,6 +244,7 @@ namespace omwfg
         void ShutdownDeviceOnly();
         bool CreateChildWindowAndSwapchain(HWND parentHwnd, int width, int height, bool hdrDisplayActive);
         bool CreatePipelineAndDescriptors();
+        void* BeginNextStreamlineFrame();
         bool CreateUpscalerComputePipeline();
         bool CreateSharedTextures(int width, int height, const GlProcs& gl);
         void DestroySharedTextures(const GlProcs* gl);
@@ -374,8 +375,9 @@ namespace omwfg
         uint64_t m_upGlToD3dVal = 0;
         uint64_t m_upD3dToGlVal = 0;
 
-        // Per-frame state handed off from ExecuteUpscale -> PresentFrame (shared FrameToken + render-res depth/MVs!)
-        void* m_curFrameToken = nullptr; // sl::FrameToken* allocated once per frame and shared by DLSS-SR + DLSS-G
+        // Per-frame state handed off from frame-start -> ExecuteUpscale -> PresentFrame (shared FrameToken + render-res depth/MVs)
+        void* m_curFrameToken = nullptr; // sl::FrameToken* opened at true frame start and consumed in PresentFrame
+        bool m_simEndedThisFrame = false;
         bool m_upRanThisFrame = false;
         uint32_t m_lastUpSlot = 0;
         int m_lastUpRenderW = 0;
