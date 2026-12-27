@@ -154,6 +154,7 @@ namespace
         GLint mipBiasLoc = -1;
         GLint exactMipBiasLoc = -1;
         GLint preUpUvScaleLoc = -1;
+        GLint preUpJitterLoc = -1;
         GLint emissiveLoc = -1;
         GLint starLoc = -1;
         GLint trueHdrEmissiveToggleLoc = -1;
@@ -2429,6 +2430,7 @@ namespace
             info.mipBiasLoc      = g.glGetUniformLocation(program, "omwUpscaleMipBias");
             info.exactMipBiasLoc = g.glGetUniformLocation(program, "omwUpscaleExactMipBias");
             info.preUpUvScaleLoc = g.glGetUniformLocation(program, "omwPreUpUvScale");
+            info.preUpJitterLoc  = g.glGetUniformLocation(program, "omwPreUpJitterNdc");
             info.projMatLoc      = g.glGetUniformLocation(program, "projectionMatrix");
             info.viewMatLoc      = g.glGetUniformLocation(program, "osg_ViewMatrix");
             info.invViewMatLoc   = g.glGetUniformLocation(program, "osg_ViewMatrixInverse");
@@ -2437,7 +2439,7 @@ namespace
             info.prevPosAttrLoc  = g_state.ext.glGetAttribLocation ? g_state.ext.glGetAttribLocation(program, "omwPrevPos") : -1;
             info.cachedMvMode    = 0.0f;
             info.flags &= static_cast<uint16_t>(~(kProgScene | kProgLuminance | kProgPreUpPost));
-            if (info.preUpUvScaleLoc >= 0)
+            if (info.preUpUvScaleLoc >= 0 || info.preUpJitterLoc >= 0)
                 info.flags |= kProgPreUpPost;
             if (info.jitterLoc < 0 && info.mipBiasLoc < 0 && info.exactMipBiasLoc < 0 &&
                 info.sceneUvScaleLoc < 0 && info.uvScaleLoc >= 0)
@@ -2479,13 +2481,22 @@ namespace
                 ? (static_cast<float>(g_state.renderH) / static_cast<float>(g_state.height)) : 1.0f;
             g.glUniform2f(info->uvScaleLoc, sx, sy);
         }
-        if ((info->flags & kProgPreUpPost) && info->preUpUvScaleLoc >= 0 && g.glUniform2f)
+        if ((info->flags & kProgPreUpPost) && g.glUniform2f)
         {
             const bool preUp = g_state.upscalerActiveThisFrame && !g_state.sawUpscalerShaderThisFrame &&
                                g_state.width > 0 && g_state.height > 0;
-            const float sx = preUp ? (static_cast<float>(g_state.renderW) / static_cast<float>(g_state.width)) : 1.0f;
-            const float sy = preUp ? (static_cast<float>(g_state.renderH) / static_cast<float>(g_state.height)) : 1.0f;
-            g.glUniform2f(info->preUpUvScaleLoc, sx, sy);
+            if (info->preUpUvScaleLoc >= 0)
+            {
+                const float sx = preUp ? (static_cast<float>(g_state.renderW) / static_cast<float>(g_state.width)) : 1.0f;
+                const float sy = preUp ? (static_cast<float>(g_state.renderH) / static_cast<float>(g_state.height)) : 1.0f;
+                g.glUniform2f(info->preUpUvScaleLoc, sx, sy);
+            }
+            if (info->preUpJitterLoc >= 0)
+            {
+                const float jx = g_state.upscalerActiveThisFrame ? g_state.jitterNdcX : 0.0f;
+                const float jy = g_state.upscalerActiveThisFrame ? g_state.jitterNdcY : 0.0f;
+                g.glUniform2f(info->preUpJitterLoc, jx, jy);
+            }
         }
     }
 

@@ -766,6 +766,7 @@ namespace omwup
 
         const std::string helper =
             "uniform vec2 omwPreUpUvScale;\n"
+            "uniform vec2 omwPreUpJitterNdc;\n"
             "vec2 omw_preup_uv(vec2 uv)\n"
             "{\n"
             "    vec2 s = (omwPreUpUvScale.x > 0.0 && omwPreUpUvScale.y > 0.0) ? omwPreUpUvScale : vec2(1.0);\n"
@@ -774,6 +775,30 @@ namespace omwup
             "    return clamp(uv * s, pad, s - pad);\n"
             "}\n";
         work.insert(insertPos, helper);
+
+        // Unjitter OpenMW's built-in omw_GetWorldPosFromUV and Rafael-pack ReconstructViewPos
+        // helpers so world/view-position reconstruction matches the Halton-jittered depth buffer
+        // (prevents water/SSR height tests in wetworld_leapo & stock wetworld from flickering).
+        auto replaceAll = [&](std::string_view needle, std::string_view repl) {
+            size_t pos = 0;
+            while ((pos = work.find(needle, pos)) != std::string::npos)
+            {
+                work.replace(pos, needle.size(), repl);
+                pos += repl.size();
+            }
+        };
+        replaceAll(
+            "vec4 clip_space = vec4(uv * 2.0 - 1.0, flippedDepth, 1.0);",
+            "vec4 clip_space = vec4((uv * 2.0 - 1.0) - omwPreUpJitterNdc, flippedDepth, 1.0);");
+        replaceAll(
+            "(uv * 2.0f - 1.0f) * depth * tanHalfFov",
+            "((uv * 2.0f - 1.0f) - omwPreUpJitterNdc) * depth * tanHalfFov");
+        replaceAll(
+            "(tex * 2.0f - 1.0f) * depth * tanHalfFov",
+            "((tex * 2.0f - 1.0f) - omwPreUpJitterNdc) * depth * tanHalfFov");
+        replaceAll(
+            "(uv * 2.0 - 1.0) * depth * tanHalfFov",
+            "((uv * 2.0 - 1.0) - omwPreUpJitterNdc) * depth * tanHalfFov");
 
         outPatched = std::move(work);
         return true;

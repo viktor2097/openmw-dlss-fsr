@@ -180,6 +180,12 @@ namespace
         GLint hasObjMvLoc = -1;
     };
 
+    struct PreUpPostUniforms
+    {
+        GLint uvScaleLoc = -1;
+        GLint jitterLoc = -1;
+    };
+
     struct FpDepthUniforms
     {
         GLint fpDepthSamplerLoc = -1;
@@ -424,7 +430,7 @@ namespace
 
         std::unordered_map<GLuint, SceneUniforms> scenePrograms;
         std::unordered_map<GLuint, GLint> luminancePrograms;
-        std::unordered_map<GLuint, GLint> preUpPostPrograms;
+        std::unordered_map<GLuint, PreUpPostUniforms> preUpPostPrograms;
         std::unordered_map<GLuint, MvecUniforms> mvecPrograms;
         std::unordered_set<GLuint> specialPrograms;
         std::unordered_set<GLuint> upMetaPrograms;
@@ -3091,9 +3097,11 @@ extern "C"
             su.prevPosAttrLoc  = S().real.glGetAttribLocation ? S().real.glGetAttribLocation(program, "omwPrevPos") : -1;
             su.cachedMvMode    = 0.0f;
             su.writesObjMvFrag = (S().objMvFragPrograms.count(program) > 0);
-            const GLint preUpLoc = S().real.glGetUniformLocation(program, "omwPreUpUvScale");
-            if (preUpLoc >= 0)
-                S().preUpPostPrograms[program] = preUpLoc;
+            PreUpPostUniforms preUp{};
+            preUp.uvScaleLoc = S().real.glGetUniformLocation(program, "omwPreUpUvScale");
+            preUp.jitterLoc  = S().real.glGetUniformLocation(program, "omwPreUpJitterNdc");
+            if (preUp.uvScaleLoc >= 0 || preUp.jitterLoc >= 0)
+                S().preUpPostPrograms[program] = preUp;
             else
                 S().preUpPostPrograms.erase(program);
             if (su.jitterLoc < 0 && su.mipBiasLoc < 0 && su.exactMipBiasLoc < 0 &&
@@ -3143,9 +3151,18 @@ extern "C"
                 {
                     const bool preUp = S().upscalerActiveThisFrame && !S().sawUpscalerShaderThisFrame &&
                                        S().width > 0 && S().height > 0;
-                    const float sx = preUp ? (static_cast<float>(S().renderW) / static_cast<float>(S().width)) : 1.0f;
-                    const float sy = preUp ? (static_cast<float>(S().renderH) / static_cast<float>(S().height)) : 1.0f;
-                    S().real.glUniform2f(preIt->second, sx, sy);
+                    if (preIt->second.uvScaleLoc >= 0)
+                    {
+                        const float sx = preUp ? (static_cast<float>(S().renderW) / static_cast<float>(S().width)) : 1.0f;
+                        const float sy = preUp ? (static_cast<float>(S().renderH) / static_cast<float>(S().height)) : 1.0f;
+                        S().real.glUniform2f(preIt->second.uvScaleLoc, sx, sy);
+                    }
+                    if (preIt->second.jitterLoc >= 0)
+                    {
+                        const float jx = S().upscalerActiveThisFrame ? S().jitterNdcX : 0.0f;
+                        const float jy = S().upscalerActiveThisFrame ? S().jitterNdcY : 0.0f;
+                        S().real.glUniform2f(preIt->second.jitterLoc, jx, jy);
+                    }
                 }
             }
         }

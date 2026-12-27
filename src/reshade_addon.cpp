@@ -59,6 +59,12 @@ namespace
         GLint hasObjMvLoc = -1;
     };
 
+    struct PreUpPostUniforms
+    {
+        GLint uvScaleLoc = -1;
+        GLint jitterLoc = -1;
+    };
+
     struct FpDepthUniforms
     {
         GLint fpDepthSamplerLoc = -1;
@@ -160,7 +166,7 @@ namespace
 
         std::unordered_map<uint64_t, SceneUniforms> scenePrograms;
         std::unordered_map<uint64_t, GLint> luminancePrograms;
-        std::unordered_map<uint64_t, GLint> preUpPostPrograms;
+        std::unordered_map<uint64_t, PreUpPostUniforms> preUpPostPrograms;
         std::unordered_map<uint64_t, MvecUniforms> mvecPrograms;
         std::unordered_map<uint64_t, FpDepthUniforms> depthPrograms;
         std::unordered_set<uint64_t> specialPipelines; // Union of up* + trueHdr for O(1) 3D fast-path check
@@ -1721,9 +1727,11 @@ namespace
             su.sceneUvScaleLoc = g_state.gl.glGetUniformLocation(prog, "omwUpscaleSceneUvScale");
             su.mipBiasLoc      = g_state.gl.glGetUniformLocation(prog, "omwUpscaleMipBias");
             su.exactMipBiasLoc = g_state.gl.glGetUniformLocation(prog, "omwUpscaleExactMipBias");
-            const GLint preUpLoc = g_state.gl.glGetUniformLocation(prog, "omwPreUpUvScale");
-            if (preUpLoc >= 0)
-                g_state.preUpPostPrograms[pipeline.handle] = preUpLoc;
+            PreUpPostUniforms preUp{};
+            preUp.uvScaleLoc = g_state.gl.glGetUniformLocation(prog, "omwPreUpUvScale");
+            preUp.jitterLoc  = g_state.gl.glGetUniformLocation(prog, "omwPreUpJitterNdc");
+            if (preUp.uvScaleLoc >= 0 || preUp.jitterLoc >= 0)
+                g_state.preUpPostPrograms[pipeline.handle] = preUp;
             else
                 g_state.preUpPostPrograms.erase(pipeline.handle);
             if (su.jitterLoc < 0 && su.mipBiasLoc < 0 && su.exactMipBiasLoc < 0 &&
@@ -1793,9 +1801,18 @@ namespace
                 {
                     const bool preUp = g_state.upscalerActiveThisFrame && !g_state.sawUpscalerShaderThisFrame &&
                                        g_state.width > 0 && g_state.height > 0;
-                    const float sx = preUp ? (static_cast<float>(g_state.renderW) / static_cast<float>(g_state.width)) : 1.0f;
-                    const float sy = preUp ? (static_cast<float>(g_state.renderH) / static_cast<float>(g_state.height)) : 1.0f;
-                    g_state.gl.glUniform2f(preIt->second, sx, sy);
+                    if (preIt->second.uvScaleLoc >= 0)
+                    {
+                        const float sx = preUp ? (static_cast<float>(g_state.renderW) / static_cast<float>(g_state.width)) : 1.0f;
+                        const float sy = preUp ? (static_cast<float>(g_state.renderH) / static_cast<float>(g_state.height)) : 1.0f;
+                        g_state.gl.glUniform2f(preIt->second.uvScaleLoc, sx, sy);
+                    }
+                    if (preIt->second.jitterLoc >= 0)
+                    {
+                        const float jx = g_state.upscalerActiveThisFrame ? g_state.jitterNdcX : 0.0f;
+                        const float jy = g_state.upscalerActiveThisFrame ? g_state.jitterNdcY : 0.0f;
+                        g_state.gl.glUniform2f(preIt->second.jitterLoc, jx, jy);
+                    }
                 }
             }
         }
