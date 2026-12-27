@@ -7,7 +7,6 @@
 #include "generated/composite_frag_spv.hpp"
 #include "generated/composite_vert_spv.hpp"
 #include "generated/fg_ui_overlay_frag_spv.hpp"
-#include "generated/fsr_reactive_comp_spv.hpp"
 #include "generated/up_post_comp_spv.hpp"
 
 #include <FidelityFX/host/backends/vk/ffx_vk.h>
@@ -184,18 +183,30 @@ namespace omwlinux
             float scaleV;
         };
 
-        struct FsrReactivePushConsts
+        bool ShouldResetCameraTemporal(
+            bool hasPrev,
+            bool curInterior,
+            bool prevInterior,
+            float frameDeltaMs,
+            bool camValid,
+            const float curEye[3],
+            const float prevEye[3],
+            const float curFwd[3],
+            const float prevFwd[3])
         {
-            uint32_t renderW;
-            uint32_t renderH;
-            uint32_t prevRenderW;
-            uint32_t prevRenderH;
-            uint32_t depthInverted;
-            uint32_t hasPrev;
-            float nearPlane;
-            float farPlane;
-            float emaAlpha;
-        };
+            if (!hasPrev || curInterior != prevInterior || frameDeltaMs > 500.0f)
+                return true;
+            if (camValid)
+            {
+                const float dx = curEye[0] - prevEye[0];
+                const float dy = curEye[1] - prevEye[1];
+                const float dz = curEye[2] - prevEye[2];
+                const float fwdDot = curFwd[0] * prevFwd[0] + curFwd[1] * prevFwd[1] + curFwd[2] * prevFwd[2];
+                if (dx * dx + dy * dy + dz * dz > 180.0f * 180.0f || fwdDot < 0.5f)
+                    return true;
+            }
+            return false;
+        }
 
         struct CompositePushConsts
         {
@@ -414,7 +425,7 @@ namespace omwlinux
         float& outJitterY)
     {
         const float ratio = (renderW > 0) ? (static_cast<float>(displayW) / static_cast<float>(renderW)) : 1.0f;
-        const int phaseCount = std::clamp(static_cast<int>(std::ceil(8.0f * ratio * ratio)), 8, 64);
+        const int phaseCount = std::clamp(static_cast<int>(std::ceil(8.0f * ratio * ratio)), 8, 72);
         const uint32_t idx = static_cast<uint32_t>((frameIndex % static_cast<uint64_t>(phaseCount)) + 1u);
         outJitterX = Halton(idx, 2) - 0.5f;
         outJitterY = Halton(idx, 3) - 0.5f;
@@ -1617,9 +1628,6 @@ namespace omwlinux
         if (m_upPostPipeline) { m_vk->vkDestroyPipeline(m_device, m_upPostPipeline, nullptr); m_upPostPipeline = VK_NULL_HANDLE; }
         if (m_upPostPipeLayout) { m_vk->vkDestroyPipelineLayout(m_device, m_upPostPipeLayout, nullptr); m_upPostPipeLayout = VK_NULL_HANDLE; }
         if (m_upPostDescLayout) { m_vk->vkDestroyDescriptorSetLayout(m_device, m_upPostDescLayout, nullptr); m_upPostDescLayout = VK_NULL_HANDLE; }
-        if (m_fsrReactivePipeline) { m_vk->vkDestroyPipeline(m_device, m_fsrReactivePipeline, nullptr); m_fsrReactivePipeline = VK_NULL_HANDLE; }
-        if (m_fsrReactivePipeLayout) { m_vk->vkDestroyPipelineLayout(m_device, m_fsrReactivePipeLayout, nullptr); m_fsrReactivePipeLayout = VK_NULL_HANDLE; }
-        if (m_fsrReactiveDescLayout) { m_vk->vkDestroyDescriptorSetLayout(m_device, m_fsrReactiveDescLayout, nullptr); m_fsrReactiveDescLayout = VK_NULL_HANDLE; }
         if (m_compPipeline) { m_vk->vkDestroyPipeline(m_device, m_compPipeline, nullptr); m_compPipeline = VK_NULL_HANDLE; }
         if (m_compPipeLayout) { m_vk->vkDestroyPipelineLayout(m_device, m_compPipeLayout, nullptr); m_compPipeLayout = VK_NULL_HANDLE; }
         if (m_compDescLayout) { m_vk->vkDestroyDescriptorSetLayout(m_device, m_compDescLayout, nullptr); m_compDescLayout = VK_NULL_HANDLE; }
@@ -1630,8 +1638,6 @@ namespace omwlinux
         if (m_linearSampler) { m_vk->vkDestroySampler(m_device, m_linearSampler, nullptr); m_linearSampler = VK_NULL_HANDLE; }
         if (m_nearestSampler) { m_vk->vkDestroySampler(m_device, m_nearestSampler, nullptr); m_nearestSampler = VK_NULL_HANDLE; }
         m_upPostDescSet = VK_NULL_HANDLE;
-        m_fsrReactiveDescSets[0] = VK_NULL_HANDLE;
-        m_fsrReactiveDescSets[1] = VK_NULL_HANDLE;
         m_compDescSet = VK_NULL_HANDLE;
         m_compDescSetDirect = VK_NULL_HANDLE;
         m_uiOverlayDescSet = VK_NULL_HANDLE;
@@ -1713,56 +1719,6 @@ namespace omwlinux
                 return false;
         }
 
-        // 1B. FSR 3.1.4 SR dynamic-object reactive mask compute pipeline
-        if (!m_fsrReactiveDescLayout)
-        {
-            VkDescriptorSetLayoutBinding b[6]{};
-            for (uint32_t i = 0; i < 4; ++i)
-                b[i] = { i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
-            b[4] = { 4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
-            b[5] = { 5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
-            VkDescriptorSetLayoutCreateInfo ci{};
-            ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-            ci.bindingCount = 6;
-            ci.pBindings = b;
-            if (m_vk->vkCreateDescriptorSetLayout(m_device, &ci, nullptr, &m_fsrReactiveDescLayout) != VK_SUCCESS)
-                return false;
-        }
-        if (!m_fsrReactivePipeLayout)
-        {
-            VkPushConstantRange pcr{ VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(FsrReactivePushConsts) };
-            VkPipelineLayoutCreateInfo ci{};
-            ci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-            ci.setLayoutCount = 1;
-            ci.pSetLayouts = &m_fsrReactiveDescLayout;
-            ci.pushConstantRangeCount = 1;
-            ci.pPushConstantRanges = &pcr;
-            if (m_vk->vkCreatePipelineLayout(m_device, &ci, nullptr, &m_fsrReactivePipeLayout) != VK_SUCCESS)
-                return false;
-        }
-        if (!m_fsrReactivePipeline)
-        {
-            VkShaderModule cs = VK_NULL_HANDLE;
-            VkShaderModuleCreateInfo smci{};
-            smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-            smci.codeSize = sizeof(kFsrReactiveCompSpv);
-            smci.pCode = kFsrReactiveCompSpv;
-            if (m_vk->vkCreateShaderModule(m_device, &smci, nullptr, &cs) != VK_SUCCESS)
-                return false;
-
-            VkComputePipelineCreateInfo cpci{};
-            cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-            cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-            cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-            cpci.stage.module = cs;
-            cpci.stage.pName = "main";
-            cpci.layout = m_fsrReactivePipeLayout;
-            VkResult r = m_vk->vkCreateComputePipelines(m_device, VK_NULL_HANDLE, 1, &cpci, nullptr, &m_fsrReactivePipeline);
-            m_vk->vkDestroyShaderModule(m_device, cs, nullptr);
-            if (r != VK_SUCCESS)
-                return false;
-        }
-
         // 2. Windowed composite & UI overlay layouts
         if (!m_compDescLayout)
         {
@@ -1827,24 +1783,21 @@ namespace omwlinux
             if (m_vk->vkCreateDescriptorPool(m_device, &dpci, nullptr, &m_descPool) != VK_SUCCESS)
                 return false;
 
-            VkDescriptorSetLayout layouts[6] = {
-                m_upPostDescLayout, m_fsrReactiveDescLayout, m_fsrReactiveDescLayout,
-                m_compDescLayout, m_compDescLayout, m_uiOverlayDescLayout
+            VkDescriptorSetLayout layouts[4] = {
+                m_upPostDescLayout, m_compDescLayout, m_compDescLayout, m_uiOverlayDescLayout
             };
-            VkDescriptorSet sets[6]{};
+            VkDescriptorSet sets[4]{};
             VkDescriptorSetAllocateInfo dsai{};
             dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
             dsai.descriptorPool = m_descPool;
-            dsai.descriptorSetCount = 6;
+            dsai.descriptorSetCount = 4;
             dsai.pSetLayouts = layouts;
             if (m_vk->vkAllocateDescriptorSets(m_device, &dsai, sets) != VK_SUCCESS)
                 return false;
             m_upPostDescSet = sets[0];
-            m_fsrReactiveDescSets[0] = sets[1];
-            m_fsrReactiveDescSets[1] = sets[2];
-            m_compDescSet = sets[3];
-            m_compDescSetDirect = sets[4];
-            m_uiOverlayDescSet = sets[5];
+            m_compDescSet = sets[1];
+            m_compDescSetDirect = sets[2];
+            m_uiOverlayDescSet = sets[3];
         }
 
         // Graphics pipelines (only when windowed render passes exist)
@@ -2420,14 +2373,6 @@ namespace omwlinux
     {
         if (m_device && m_vk)
             m_vk->vkDeviceWaitIdle(m_device);
-        DestroySharedImage(m_fsrHistory[0], nullptr);
-        DestroySharedImage(m_fsrHistory[1], nullptr);
-        DestroySharedImage(m_fsrReactiveMask, nullptr);
-        m_fsrHistIdx = 0;
-        m_fsrReactiveReady = false;
-        m_fsrHasPrevFrame = false;
-        m_fsrPrevRenderW = 0;
-        m_fsrPrevRenderH = 0;
         if (m_upSharedResCreated && m_ffxInterface.fpDestroyResource)
         {
             m_ffxInterface.fpDestroyResource(&m_ffxInterface, m_upSharedDilatedDepth, m_ffxSharedCtxId);
@@ -2487,45 +2432,8 @@ namespace omwlinux
             m_upSharedResCreated = true;
         }
 
-        // Lazy-allocate FSR 3.1.4 dynamic-object reactive mask ping-pong EMA history (zero VRAM cost on DLSS-SR)
-        const GlInteropProcs dummyGl{};
-        if (m_fsrReactivePipeline && m_fsrReactiveDescSets[0] && m_fsrReactiveDescSets[1] &&
-            m_upColorIn.view && m_upDepthIn.view && m_upMvecIn.view &&
-            CreateSharedImage(m_width, m_height, VK_FORMAT_R16G16B16A16_SFLOAT, GL_RGBA16F, VK_IMAGE_USAGE_STORAGE_BIT, false, false, 0, m_fsrHistory[0], dummyGl) &&
-            CreateSharedImage(m_width, m_height, VK_FORMAT_R16G16B16A16_SFLOAT, GL_RGBA16F, VK_IMAGE_USAGE_STORAGE_BIT, false, false, 0, m_fsrHistory[1], dummyGl) &&
-            CreateSharedImage(m_width, m_height, VK_FORMAT_R8_UNORM, GL_R8, VK_IMAGE_USAGE_STORAGE_BIT, false, false, 0, m_fsrReactiveMask, dummyGl))
-        {
-            for (uint32_t p = 0; p < 2; ++p)
-            {
-                const uint32_t prevIdx = p;
-                const uint32_t curIdx = 1u - p;
-                VkDescriptorImageInfo rInfos[6] = {
-                    { m_nearestSampler, m_upColorIn.view,           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
-                    { m_nearestSampler, m_upDepthIn.view,           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
-                    { m_nearestSampler, m_upMvecIn.view,            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
-                    { m_linearSampler,  m_fsrHistory[prevIdx].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
-                    { VK_NULL_HANDLE,   m_fsrHistory[curIdx].view,  VK_IMAGE_LAYOUT_GENERAL },
-                    { VK_NULL_HANDLE,   m_fsrReactiveMask.view,     VK_IMAGE_LAYOUT_GENERAL },
-                };
-                VkWriteDescriptorSet rWds[6]{};
-                for (uint32_t i = 0; i < 6; ++i)
-                {
-                    rWds[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                    rWds[i].dstSet = m_fsrReactiveDescSets[p];
-                    rWds[i].dstBinding = i;
-                    rWds[i].descriptorCount = 1;
-                    rWds[i].descriptorType = (i < 4) ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-                    rWds[i].pImageInfo = &rInfos[i];
-                }
-                m_vk->vkUpdateDescriptorSets(m_device, 6, rWds, 0, nullptr);
-            }
-            m_fsrHistIdx = 0;
-            m_fsrReactiveReady = true;
-            m_fsrHasPrevFrame = false;
-        }
-
-        omwhdr::LogInfo("[FSR3-VK] Created AMD FSR 3.1.4 Vulkan Super Resolution context (%dx%d, hdr=%d, revZ=%d, reactive=%d)",
-            m_width, m_height, linearHdr ? 1 : 0, depthInverted ? 1 : 0, m_fsrReactiveReady ? 1 : 0);
+        omwhdr::LogInfo("[FSR3-VK] Created AMD FSR 3.1.4 Vulkan Super Resolution context (%dx%d, hdr=%d, revZ=%d)",
+            m_width, m_height, linearHdr ? 1 : 0, depthInverted ? 1 : 0);
         return true;
     }
 
@@ -2975,20 +2883,14 @@ namespace omwlinux
         }
 
         // 2. Discontinuity / resolution-change / shader-recompile-hitch temporal reset check
-        bool reset = !m_upHasPrevCam ||
-                     (activeBackend != m_lastUpBackend) ||
-                     (renderW != m_lastUpRenderW) ||
-                     (renderH != m_lastUpRenderH) ||
-                     (cam.isInterior != m_upPrevIsInterior) ||
-                     (frameDeltaMs > 100.0f);
-        if (m_upHasPrevCam && cam.valid)
-        {
-            const float dx = cam.eyePos[0] - m_upPrevCamPos[0];
-            const float dy = cam.eyePos[1] - m_upPrevCamPos[1];
-            const float dz = cam.eyePos[2] - m_upPrevCamPos[2];
-            if (dx * dx + dy * dy + dz * dz > 500.0f * 500.0f)
-                reset = true;
-        }
+        const float curUpFwd[3] = { -cam.invView[8], -cam.invView[9], -cam.invView[10] };
+        const bool reset =
+            (activeBackend != m_lastUpBackend) ||
+            (renderW != m_lastUpRenderW) ||
+            (renderH != m_lastUpRenderH) ||
+            ShouldResetCameraTemporal(
+                m_upHasPrevCam, cam.isInterior, m_upPrevIsInterior, frameDeltaMs,
+                cam.valid, cam.eyePos, m_upPrevCamPos, curUpFwd, m_upPrevCamFwd);
 
         // Transition inputs to SHADER_READ_ONLY_OPTIMAL and upscaledLinear to GENERAL
         TransitionImage(m_upCmdBuf, m_upColorIn.image, m_upColorIn.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -3051,52 +2953,6 @@ namespace omwlinux
                 const float nearP = std::max(cam.nearPlane, 0.1f);
                 const float farP = std::max(cam.farPlane, nearP + 1.0f);
 
-                // Generate frame-rate-independent (~100 ms EMA) dynamic-object reactive mask
-                // (catches zero-MV walking/sprinting NPCs at any FPS from 30 to 500+).
-                if (m_fsrReactiveReady)
-                {
-                    const uint32_t prevIdx = m_fsrHistIdx;
-                    const uint32_t curIdx = 1u - prevIdx;
-                    SharedImage& prevHist = m_fsrHistory[prevIdx];
-                    SharedImage& curHist  = m_fsrHistory[curIdx];
-
-                    TransitionImage(m_upCmdBuf, prevHist.image, prevHist.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                    VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-                    TransitionImage(m_upCmdBuf, curHist.image, curHist.layout, VK_IMAGE_LAYOUT_GENERAL,
-                                    VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-                    TransitionImage(m_upCmdBuf, m_fsrReactiveMask.image, m_fsrReactiveMask.layout, VK_IMAGE_LAYOUT_GENERAL,
-                                    VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-
-                    m_vk->vkCmdBindPipeline(m_upCmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, m_fsrReactivePipeline);
-                    m_vk->vkCmdBindDescriptorSets(m_upCmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, m_fsrReactivePipeLayout, 0, 1, &m_fsrReactiveDescSets[prevIdx], 0, nullptr);
-
-                    const float dtClamped = std::clamp(frameDeltaMs, 0.5f, 100.0f);
-                    FsrReactivePushConsts rpc{};
-                    rpc.renderW = static_cast<uint32_t>(renderW);
-                    rpc.renderH = static_cast<uint32_t>(renderH);
-                    rpc.prevRenderW = m_fsrPrevRenderW;
-                    rpc.prevRenderH = m_fsrPrevRenderH;
-                    rpc.depthInverted = cam.depthInverted ? 1u : 0u;
-                    rpc.hasPrev = (!reset && m_fsrHasPrevFrame) ? 1u : 0u;
-                    rpc.nearPlane = nearP;
-                    rpc.farPlane = farP;
-                    rpc.emaAlpha = std::clamp(1.0f - std::exp(-dtClamped / 100.0f), 0.015f, 0.45f);
-                    m_vk->vkCmdPushConstants(m_upCmdBuf, m_fsrReactivePipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rpc), &rpc);
-                    m_vk->vkCmdDispatch(m_upCmdBuf, (rpc.renderW + 7u) / 8u, (rpc.renderH + 7u) / 8u, 1u);
-
-                    TransitionImage(m_upCmdBuf, m_fsrReactiveMask.image, m_fsrReactiveMask.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                    VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-
-                    m_fsrHistIdx = curIdx;
-                    m_fsrHasPrevFrame = true;
-                    m_fsrPrevRenderW = static_cast<uint32_t>(renderW);
-                    m_fsrPrevRenderH = static_cast<uint32_t>(renderH);
-                }
-
                 FfxFsr3UpscalerDispatchDescription dd{};
                 dd.commandList = ffxGetCommandListVK(m_upCmdBuf);
                 dd.color = ffxGetResourceVK(m_upColorIn.image,
@@ -3108,16 +2964,6 @@ namespace omwlinux
                 dd.motionVectors = ffxGetResourceVK(m_upMvecIn.image,
                     ffxGetImageResourceDescriptionVK(m_upMvecIn.image, m_upMvecIn.createInfo),
                     L"OMW_Mvec", FFX_RESOURCE_STATE_COMPUTE_READ);
-                if (m_fsrReactiveReady)
-                {
-                    FfxResource reactiveRes = ffxGetResourceVK(m_fsrReactiveMask.image,
-                        ffxGetImageResourceDescriptionVK(m_fsrReactiveMask.image, m_fsrReactiveMask.createInfo),
-                        L"OMW_Reactive", FFX_RESOURCE_STATE_COMPUTE_READ);
-                    // Feed BOTH reactive (resets fAccumulation via fShadingChange) AND transparencyAndComposition
-                    // Suppresses fNewLockIntensity & LumaInstability via fReactiveMask in FSR 3.1.4 accumulate.
-                    dd.reactive = reactiveRes;
-                    dd.transparencyAndComposition = reactiveRes;
-                }
                 dd.output = ffxGetResourceVK(m_upscaledLinear.image,
                     ffxGetImageResourceDescriptionVK(m_upscaledLinear.image, m_upscaledLinear.createInfo, FFX_RESOURCE_USAGE_UAV),
                     L"OMW_Output", FFX_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -3138,8 +2984,8 @@ namespace omwlinux
                 dd.frameTimeDelta = std::clamp(frameDeltaMs, 1.0f, 1000.0f);
                 dd.preExposure = 1.0f;
                 dd.reset = reset;
-                dd.cameraNear = cam.depthInverted ? farP : nearP;
-                dd.cameraFar = cam.depthInverted ? nearP : farP;
+                dd.cameraNear = nearP;
+                dd.cameraFar = farP;
                 dd.cameraFovAngleVertical = std::clamp(cam.fovRad, 0.1f, 3.0f);
                 dd.viewSpaceToMetersFactor = 0.0142875f;
                 dd.flags = 0;
@@ -3157,6 +3003,9 @@ namespace omwlinux
             m_upPrevCamPos[0] = cam.eyePos[0];
             m_upPrevCamPos[1] = cam.eyePos[1];
             m_upPrevCamPos[2] = cam.eyePos[2];
+            m_upPrevCamFwd[0] = curUpFwd[0];
+            m_upPrevCamFwd[1] = curUpFwd[1];
+            m_upPrevCamFwd[2] = curUpFwd[2];
             m_upPrevIsInterior = cam.isInterior;
             m_upHasPrevCam = true;
         }
@@ -4038,35 +3887,40 @@ namespace omwlinux
                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
 
             // 3. Discontinuity / camera matrix update
-            bool fgReset = !m_fgHasPrevCam ||
-                           (cam.isInterior != m_fgPrevIsInterior) ||
-                           (useDlssG != m_fgLastUsedDlssG) ||
-                           (frameDeltaMs > 100.0f);
-            if (m_fgHasPrevCam)
-            {
-                const float dx = cam.eyePos[0] - m_fgPrevCamPos[0];
-                const float dy = cam.eyePos[1] - m_fgPrevCamPos[1];
-                const float dz = cam.eyePos[2] - m_fgPrevCamPos[2];
-                if (dx * dx + dy * dy + dz * dz > 500.0f * 500.0f)
-                    fgReset = true;
-            }
+            const float curFgFwd[3] = { -cam.invView[8], -cam.invView[9], -cam.invView[10] };
+            const bool fgReset =
+                (useDlssG != m_fgLastUsedDlssG) ||
+                ShouldResetCameraTemporal(
+                    m_fgHasPrevCam, cam.isInterior, m_fgPrevIsInterior, frameDeltaMs,
+                    true, cam.eyePos, m_fgPrevCamPos, curFgFwd, m_fgPrevCamFwd);
 
+            auto copyProjToVkDepth = [](float dst[16], const float src[16], bool depthInverted) {
+                std::memcpy(dst, src, 16 * sizeof(float));
+                if (!depthInverted)
+                {
+                    // Remap OpenGL [-1, +1] clip Z to Vulkan/NGX [0, 1] for standard-Z projection
+                    for (int i = 0; i < 4; ++i)
+                        dst[i * 4 + 2] = 0.5f * dst[i * 4 + 2] + 0.5f * dst[i * 4 + 3];
+                }
+            };
             float camViewToClip[16];
             float clipToCamView[16];
             float clipToPrevClip[16];
             float prevClipToClip[16];
-            std::memcpy(camViewToClip, cam.proj, sizeof(camViewToClip));
+            copyProjToVkDepth(camViewToClip, cam.proj, cam.depthInverted);
             Invert4x4(clipToCamView, camViewToClip);
 
             if (m_fgHasPrevCam && !fgReset)
             {
                 float prevWorldToView[16];
                 Invert4x4(prevWorldToView, m_fgPrevViewToWorld);
+                float prevViewToClip[16];
+                copyProjToVkDepth(prevViewToClip, m_fgPrevViewToClip, cam.depthInverted);
                 float camToPrevCam[16];
                 Mul4x4(camToPrevCam, cam.invView, prevWorldToView);
                 float clipToPrevCam[16];
                 Mul4x4(clipToPrevCam, clipToCamView, camToPrevCam);
-                Mul4x4(clipToPrevClip, clipToPrevCam, m_fgPrevViewToClip);
+                Mul4x4(clipToPrevClip, clipToPrevCam, prevViewToClip);
                 Invert4x4(prevClipToClip, clipToPrevClip);
             }
             else
@@ -4078,6 +3932,9 @@ namespace omwlinux
             m_fgPrevCamPos[0] = cam.eyePos[0];
             m_fgPrevCamPos[1] = cam.eyePos[1];
             m_fgPrevCamPos[2] = cam.eyePos[2];
+            m_fgPrevCamFwd[0] = curFgFwd[0];
+            m_fgPrevCamFwd[1] = curFgFwd[1];
+            m_fgPrevCamFwd[2] = curFgFwd[2];
             std::memcpy(m_fgPrevViewToWorld, cam.invView, sizeof(m_fgPrevViewToWorld));
             std::memcpy(m_fgPrevViewToClip, cam.proj, sizeof(m_fgPrevViewToClip));
             m_fgPrevIsInterior = cam.isInterior;
@@ -4131,7 +3988,11 @@ namespace omwlinux
                 gin.cameraNear = std::max(cam.nearPlane, 0.1f);
                 gin.cameraFar = std::max(cam.farPlane, gin.cameraNear + 1.0f);
                 gin.cameraFovRad = std::clamp(cam.fovRad, 0.1f, 3.0f);
-                gin.cameraAspectRatio = static_cast<float>(m_width) / static_cast<float>(std::max(m_height, 1));
+                const float p0 = std::fabs(cam.proj[0]);
+                const float p5 = std::fabs(cam.proj[5]);
+                gin.cameraAspectRatio = (p0 > 1e-5f && p5 > 1e-5f)
+                    ? (p5 / p0)
+                    : (static_cast<float>(m_width) / static_cast<float>(std::max(m_height, 1)));
                 gin.colorBuffersHdr = (m_outMode != 2);
                 gin.depthInverted = cam.depthInverted;
                 gin.reset = fgReset;

@@ -40,14 +40,12 @@ macro(compile_spv_header SHADER_SRC VAR_NAME OUT_HDR)
 endmacro()
 
 compile_spv_header("${CMAKE_CURRENT_SOURCE_DIR}/shaders/up_post.comp"       kUpPostCompSpv      "${GEN_DIR}/up_post_comp_spv.hpp")
-compile_spv_header("${CMAKE_CURRENT_SOURCE_DIR}/shaders/fsr_reactive.comp"  kFsrReactiveCompSpv "${GEN_DIR}/fsr_reactive_comp_spv.hpp")
 compile_spv_header("${CMAKE_CURRENT_SOURCE_DIR}/shaders/composite.vert"     kCompositeVertSpv   "${GEN_DIR}/composite_vert_spv.hpp")
 compile_spv_header("${CMAKE_CURRENT_SOURCE_DIR}/shaders/composite.frag"     kCompositeFragSpv   "${GEN_DIR}/composite_frag_spv.hpp")
 compile_spv_header("${CMAKE_CURRENT_SOURCE_DIR}/shaders/fg_ui_overlay.frag" kFgUiOverlayFragSpv "${GEN_DIR}/fg_ui_overlay_frag_spv.hpp")
 
 set(LOCAL_SPV_HEADERS
     "${GEN_DIR}/up_post_comp_spv.hpp"
-    "${GEN_DIR}/fsr_reactive_comp_spv.hpp"
     "${GEN_DIR}/composite_vert_spv.hpp"
     "${GEN_DIR}/composite_frag_spv.hpp"
     "${GEN_DIR}/fg_ui_overlay_frag_spv.hpp"

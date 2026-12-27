@@ -579,121 +579,6 @@ PSOut PSMain(VSOut i)
             }
         }
 
-        const char* kFsrReactiveComputeHlsl = R"HLSL(
-cbuffer FsrReactiveParams : register(b0)
-{
-    uint  renderW;
-    uint  renderH;
-    uint  prevRenderW;
-    uint  prevRenderH;
-    uint  depthInverted;
-    uint  hasPrev;
-    float nearPlane;
-    float farPlane;
-    float emaAlpha;
-    float invHistW;
-    float invHistH;
-};
-
-Texture2D<float4>   gCurColor    : register(t0);
-Texture2D<float>    gCurDepth    : register(t1);
-Texture2D<float2>   gCurMvec     : register(t2);
-Texture2D<float4>   gPrevHistory : register(t3);
-RWTexture2D<float4> gOutHistory  : register(u0);
-RWTexture2D<float>  gOutReactive : register(u1);
-SamplerState        gLinear      : register(s0);
-
-float LinearizeDepth(float d)
-{
-    float n = nearPlane;
-    float f = farPlane;
-    float denom = (depthInverted != 0u)
-        ? max(n + d * (f - n), 1e-5)
-        : max(f - d * (f - n), 1e-5);
-    return clamp((n * f) / denom, n, f);
-}
-
-float3 PerceptualColor(float3 c)
-{
-    return log2(1.0 + max(c, 0.0));
-}
-
-[numthreads(8, 8, 1)]
-void CSMain(uint3 tid : SV_DispatchThreadID)
-{
-    int2 gid = int2(tid.xy);
-    if (gid.x >= int(renderW) || gid.y >= int(renderH))
-        return;
-
-    float curD = gCurDepth.Load(int3(gid, 0));
-    float curLogZ = log2(1.0 + LinearizeDepth(curD));
-    float3 curC = PerceptualColor(gCurColor.Load(int3(gid, 0)).rgb);
-    float4 curHist = float4(curC, curLogZ);
-
-    if (hasPrev == 0u || prevRenderW != renderW || prevRenderH != renderH)
-    {
-        gOutHistory[gid] = curHist;
-        gOutReactive[gid] = 0.0;
-        return;
-    }
-
-    float2 mv = gCurMvec.Load(int3(gid, 0));
-    float2 prevPxF = (float2(gid) + 0.5) + mv * float2(float(renderW), float(renderH));
-    int2 prevPx = int2(floor(prevPxF));
-
-    if (prevPxF.x < 0.0 || prevPxF.y < 0.0 || prevPxF.x >= float(renderW) || prevPxF.y >= float(renderH))
-    {
-        gOutHistory[gid] = curHist;
-        gOutReactive[gid] = 0.0;
-        return;
-    }
-
-    // 3x3 reprojected EMA history bounds absorb +/-0.5px Halton jitter while catching moving NPCs
-    // even at 300-500 FPS (<0.2 px/frame) via a frame-rate-independent ~100 ms EMA window.
-    float minPrevLogZ = 1e30;
-    float maxPrevLogZ = -1e30;
-    float3 minPrevC = float3(1e30, 1e30, 1e30);
-    float3 maxPrevC = float3(-1e30, -1e30, -1e30);
-    int2 maxCoord = int2(int(renderW) - 1, int(renderH) - 1);
-
-    [unroll]
-    for (int dy = -1; dy <= 1; ++dy)
-    {
-        [unroll]
-        for (int dx = -1; dx <= 1; ++dx)
-        {
-            int2 p = clamp(prevPx + int2(dx, dy), int2(0, 0), maxCoord);
-            float4 h = gPrevHistory.Load(int3(p, 0));
-            minPrevLogZ = min(minPrevLogZ, h.a);
-            maxPrevLogZ = max(maxPrevLogZ, h.a);
-            minPrevC = min(minPrevC, h.rgb);
-            maxPrevC = max(maxPrevC, h.rgb);
-        }
-    }
-
-    // Sub-pixel bilinear advection clamped to [0.5, renderSize - 0.5] inside the display-sized history texture.
-    float2 clampedPrevPxF = clamp(prevPxF, float2(0.5, 0.5), float2(float(renderW) - 0.5, float(renderH) - 0.5));
-    float4 prevCenter = gPrevHistory.SampleLevel(gLinear, clampedPrevPxF * float2(invHistW, invHistH), 0);
-
-    // 1. Dynamic depth discrepancy (leading-edge foreground occlusion + trailing-edge reveal)
-    float closeDiff = max(0.0, minPrevLogZ - curLogZ);
-    float farDiff   = max(0.0, curLogZ - maxPrevLogZ);
-    float depthReactive = smoothstep(0.08, 0.24, max(closeDiff, farDiff));
-
-    // 2. Interior dynamic motion mismatch (animated limbs/armor inside NPC silhouette)
-    float3 boxExtent = maxPrevC - minPrevC;
-    float3 pad = boxExtent * 0.15 + float3(0.05, 0.05, 0.05);
-    float3 outDist = max(float3(0.0, 0.0, 0.0), curC - (maxPrevC + pad))
-                   + max(float3(0.0, 0.0, 0.0), (minPrevC - pad) - curC);
-    float colorReactive = smoothstep(0.05, 0.22, length(outDist)) * 0.95;
-
-    float reactive = clamp(max(depthReactive, colorReactive), 0.0, 0.95);
-
-    gOutHistory[gid] = lerp(prevCenter, curHist, emaAlpha);
-    gOutReactive[gid] = reactive;
-}
-)HLSL";
-
         const char* kUpPostComputeHlsl = R"HLSL(
 cbuffer PostParams : register(b0)
 {
@@ -735,7 +620,10 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
     if (debugView == 0u)
     {
         float3 up = gUpscaled.Load(int3(tid.xy, 0)).rgb;
-        gOut[tid.xy] = float4(EncodeOut(up), 1.0);
+        // Preserve sanitized upstream alpha (e.g. VAIO cloud occlusion for downstream godrays)
+        float rawA = gColorIn.SampleLevel(gLinear, uvRender, 0).a;
+        float alpha = (rawA >= -65504.0 && rawA <= 65504.0) ? rawA : 1.0;
+        gOut[tid.xy] = float4(EncodeOut(up), alpha);
         return;
     }
     if (debugView == 1u)
@@ -787,6 +675,52 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
             r[2] = sl::float4(m[8], m[9], m[10], m[11]);
             r[3] = sl::float4(m[12], m[13], m[14], m[15]);
             return r;
+        }
+
+        // OpenMW's standard-Z projection maps clip Z to OpenGL [-1, +1]; D3D12/Streamline expects [0, 1].
+        // Reverse-Z already maps directly to [1, 0] via glClipControl(ZERO_TO_ONE).
+        sl::float4x4 ToSlProjMat(const float m[16], bool depthInverted)
+        {
+            sl::float4x4 r = ToSlMat(m);
+            if (!depthInverted)
+            {
+                for (uint32_t i = 0; i < 4; ++i)
+                    r[i].z = 0.5f * r[i].z + 0.5f * r[i].w;
+            }
+            return r;
+        }
+
+        float ComputeProjAspect(const float proj[16], int fallbackW, int fallbackH)
+        {
+            const float p0 = std::fabs(proj[0]);
+            const float p5 = std::fabs(proj[5]);
+            if (p0 > 1e-5f && p5 > 1e-5f)
+                return p5 / p0;
+            return (fallbackH > 0) ? (static_cast<float>(fallbackW) / static_cast<float>(fallbackH)) : (16.0f / 9.0f);
+        }
+
+        bool ShouldResetCameraTemporal(
+            bool hasPrev,
+            bool curInterior,
+            bool prevInterior,
+            const float curPos[3],
+            const float prevPos[3],
+            const float curFwd[3],
+            const float prevFwd[3],
+            float frameDeltaMs)
+        {
+            if (!hasPrev || curInterior != prevInterior || frameDeltaMs > 500.0f)
+                return true;
+            const float dx = curPos[0] - prevPos[0];
+            const float dy = curPos[1] - prevPos[1];
+            const float dz = curPos[2] - prevPos[2];
+            // 180 Morrowind units (~2.6m) catches 1st<->3rd person camera toggles & teleports cleanly
+            if (dx * dx + dy * dy + dz * dz > 180.0f * 180.0f)
+                return true;
+            const float fwdDot = curFwd[0] * prevFwd[0] + curFwd[1] * prevFwd[1] + curFwd[2] * prevFwd[2];
+            if (fwdDot < 0.5f)
+                return true;
+            return false;
         }
     }
 
@@ -1268,13 +1202,17 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
         rtvH.ptr += m_rtvStride;
         if (!makeRt(DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, m_uiAlphaTex, rtvH)) return false;
 
-        // Create AMD FSR 3.1 Frame Generation context when FSR3 backend is active
-        if (m_activeBackend == 2 && m_fsr3Initialized)
+        // Initialize high-resolution QPC timer unconditionally for both DLSS-G and FSR3 FG stall resets
         {
             LARGE_INTEGER freq{};
             QueryPerformanceFrequency(&freq);
             m_qpcFreq = static_cast<uint64_t>(freq.QuadPart);
             m_lastFrameTimeQpc = 0;
+        }
+
+        // Create AMD FSR 3.1 Frame Generation context when FSR3 backend is active
+        if (m_activeBackend == 2 && m_fsr3Initialized)
+        {
             m_fsrFrameId = 0;
             if (!EnsureFsrFgContext(true, hdrDisplayActive))
                 return false;
@@ -1602,8 +1540,6 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
         if (gl && gl->glFinish)
             gl->glFinish();
 
-        DestroyFsrReactiveResources(false);
-
         auto destroyOne = [&](SharedTexturePair& p) {
             if (gl)
             {
@@ -1670,7 +1606,7 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
             m_upD3dToGlVal = 0;
             m_upGpuSyncActive = true;
             m_upGpuSyncVerified = false;
-            omwhdr::LogInfo("[GL-D3D12] Zero-stall GPU semaphore sync active for upscaler (2-slot ring)");
+            omwhdr::LogInfo("[GL-D3D12] Zero-stall GPU semaphore sync active for upscaler (%u-slot ring)", kUpRingSize);
         }
         else
         {
@@ -1697,19 +1633,21 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
         m_upGpuSyncVerified = false;
     }
 
-    bool D3D12StreamlinePresenter::EnsureFsrUpscalerContext(int displayW, int displayH, bool depthInverted)
+    bool D3D12StreamlinePresenter::EnsureFsrUpscalerContext(int displayW, int displayH, bool depthInverted, bool linearHdr)
     {
         if (!m_fsr3Initialized || !m_fsrSrSupported || !g_ffx.createContext)
             return false;
-        if (m_ffxUpscaleCtx && m_ffxUpscaleDepthInv == depthInverted)
+        if (m_ffxUpscaleCtx && m_ffxUpscaleDepthInv == depthInverted && m_ffxUpscaleLinearHdr == linearHdr)
             return true;
 
         DestroyFsrUpscalerContext();
 
+        // OpenMW's scene is already exposure-normalized (1.0 = reference white), matching DLSS-SR's
+        // useAutoExposure = false. Leaving auto-exposure off prevents frame-to-frame exposure pumping
+        // from flickering point lights and keeps HDR lamppost highlights stable.
         ffxCreateContextDescUpscale upCreate{};
         upCreate.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
-        upCreate.flags = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE |
-                         FFX_UPSCALE_ENABLE_AUTO_EXPOSURE |
+        upCreate.flags = (linearHdr ? FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE : FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE) |
                          (depthInverted ? FFX_UPSCALE_ENABLE_DEPTH_INVERTED : 0u);
         upCreate.maxRenderSize = { static_cast<uint32_t>(displayW), static_cast<uint32_t>(displayH) };
         upCreate.maxUpscaleSize = { static_cast<uint32_t>(displayW), static_cast<uint32_t>(displayH) };
@@ -1728,6 +1666,7 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
             return false;
         }
         m_ffxUpscaleDepthInv = depthInverted;
+        m_ffxUpscaleLinearHdr = linearHdr;
         const char* upVerName = "3.1.6";
         ffxQueryGetProviderVersion verQ{};
         verQ.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
@@ -1746,152 +1685,6 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
             g_ffx.destroyContext(&m_ffxUpscaleCtx, nullptr);
         }
         m_ffxUpscaleCtx = nullptr;
-        m_fsrHistValid = false;
-    }
-
-    void D3D12StreamlinePresenter::DestroyFsrReactiveResources(bool destroyPipeline)
-    {
-        m_fsrHistTex[0].Reset();
-        m_fsrHistTex[1].Reset();
-        m_fsrReactiveTex.Reset();
-        m_fsrReactiveHeap.Reset();
-        m_fsrHistPing = 0;
-        m_fsrHistValid = false;
-        m_fsrPrevRenderW = 0;
-        m_fsrPrevRenderH = 0;
-        if (destroyPipeline)
-        {
-            m_fsrReactivePso.Reset();
-            m_fsrReactiveRootSig.Reset();
-        }
-    }
-
-    bool D3D12StreamlinePresenter::EnsureFsrReactiveResources()
-    {
-        if (!m_nativeDevice || m_width <= 0 || m_height <= 0 || !m_upSlots[0].colorIn.d3dTex)
-            return false;
-
-        if (!m_fsrReactivePso)
-        {
-            Microsoft::WRL::ComPtr<ID3DBlob> csBlob, errBlob;
-            if (FAILED(D3DCompile(kFsrReactiveComputeHlsl, std::strlen(kFsrReactiveComputeHlsl), "fsr_reactive_cs",
-                    nullptr, nullptr, "CSMain", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &csBlob, &errBlob)))
-            {
-                omwhdr::LogWarn("[FSR-SR] Reactive CS compile failed: %s",
-                    errBlob ? static_cast<const char*>(errBlob->GetBufferPointer()) : "?");
-                return false;
-            }
-
-            D3D12_DESCRIPTOR_RANGE ranges[2]{};
-            ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-            ranges[0].NumDescriptors = 4;
-            ranges[0].BaseShaderRegister = 0;
-            ranges[0].OffsetInDescriptorsFromTableStart = 0;
-
-            ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-            ranges[1].NumDescriptors = 2;
-            ranges[1].BaseShaderRegister = 0;
-            ranges[1].OffsetInDescriptorsFromTableStart = 4;
-
-            D3D12_ROOT_PARAMETER params[2]{};
-            params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-            params[0].Constants.ShaderRegister = 0;
-            params[0].Constants.Num32BitValues = 11;
-            params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-
-            params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-            params[1].DescriptorTable.NumDescriptorRanges = 2;
-            params[1].DescriptorTable.pDescriptorRanges = ranges;
-            params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-
-            D3D12_STATIC_SAMPLER_DESC samp{};
-            samp.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
-            samp.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-            samp.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-            samp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-            samp.ShaderRegister = 0;
-            samp.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-
-            D3D12_ROOT_SIGNATURE_DESC rsd{};
-            rsd.NumParameters = 2;
-            rsd.pParameters = params;
-            rsd.NumStaticSamplers = 1;
-            rsd.pStaticSamplers = &samp;
-
-            Microsoft::WRL::ComPtr<ID3DBlob> sigBlob;
-            if (FAILED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sigBlob, &errBlob)))
-                return false;
-            if (FAILED(m_nativeDevice->CreateRootSignature(0, sigBlob->GetBufferPointer(), sigBlob->GetBufferSize(), IID_PPV_ARGS(&m_fsrReactiveRootSig))))
-                return false;
-
-            D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
-            pso.pRootSignature = m_fsrReactiveRootSig.Get();
-            pso.CS = { csBlob->GetBufferPointer(), csBlob->GetBufferSize() };
-            if (FAILED(m_nativeDevice->CreateComputePipelineState(&pso, IID_PPV_ARGS(&m_fsrReactivePso))))
-            {
-                m_fsrReactiveRootSig.Reset();
-                return false;
-            }
-        }
-
-        if (m_fsrReactiveTex && m_fsrHistTex[0] && m_fsrHistTex[1] && m_fsrReactiveHeap)
-            return true;
-
-        DestroyFsrReactiveResources(false);
-
-        auto makeTex = [&](DXGI_FORMAT fmt, Microsoft::WRL::ComPtr<ID3D12Resource>& out) -> bool {
-            D3D12_HEAP_PROPERTIES hp{};
-            hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-            D3D12_RESOURCE_DESC rd{};
-            rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            rd.Width = static_cast<UINT64>(m_width);
-            rd.Height = static_cast<UINT>(m_height);
-            rd.DepthOrArraySize = 1;
-            rd.MipLevels = 1;
-            rd.Format = fmt;
-            rd.SampleDesc.Count = 1;
-            rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-            return SUCCEEDED(m_nativeDevice->CreateCommittedResource(
-                &hp, D3D12_HEAP_FLAG_NONE, &rd,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&out)));
-        };
-
-        if (!makeTex(DXGI_FORMAT_R16G16B16A16_FLOAT, m_fsrHistTex[0]) ||
-            !makeTex(DXGI_FORMAT_R16G16B16A16_FLOAT, m_fsrHistTex[1]) ||
-            !makeTex(DXGI_FORMAT_R8_UNORM, m_fsrReactiveTex))
-        {
-            DestroyFsrReactiveResources(false);
-            return false;
-        }
-
-        D3D12_DESCRIPTOR_HEAP_DESC hd{};
-        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        hd.NumDescriptors = 6 * kUpRingSize * 2;
-        hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-        if (FAILED(m_nativeDevice->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&m_fsrReactiveHeap))))
-        {
-            DestroyFsrReactiveResources(false);
-            return false;
-        }
-
-        // Table index = (slot * 2 + outPing) * 6 -> t0:color, t1:depth, t2:mvec, t3:prevHist, u0:outHist, u1:outReactive
-        D3D12_CPU_DESCRIPTOR_HANDLE h = m_fsrReactiveHeap->GetCPUDescriptorHandleForHeapStart();
-        for (uint32_t s = 0; s < kUpRingSize; ++s)
-        {
-            for (uint32_t outPing = 0; outPing < 2; ++outPing)
-            {
-                const uint32_t prevPing = 1u - outPing;
-                m_nativeDevice->CreateShaderResourceView(m_upSlots[s].colorIn.d3dTex.Get(), nullptr, h); h.ptr += m_upPostDescStride;
-                m_nativeDevice->CreateShaderResourceView(m_upSlots[s].depthIn.d3dTex.Get(), nullptr, h); h.ptr += m_upPostDescStride;
-                m_nativeDevice->CreateShaderResourceView(m_upSlots[s].mvecIn.d3dTex.Get(),  nullptr, h); h.ptr += m_upPostDescStride;
-                m_nativeDevice->CreateShaderResourceView(m_fsrHistTex[prevPing].Get(),      nullptr, h); h.ptr += m_upPostDescStride;
-                m_nativeDevice->CreateUnorderedAccessView(m_fsrHistTex[outPing].Get(), nullptr, nullptr, h); h.ptr += m_upPostDescStride;
-                m_nativeDevice->CreateUnorderedAccessView(m_fsrReactiveTex.Get(),      nullptr, nullptr, h); h.ptr += m_upPostDescStride;
-            }
-        }
-
-        omwhdr::LogInfo("[FSR-SR] Dynamic-object EMA reactive mask ready (%dx%d)", m_width, m_height);
-        return true;
     }
 
     void D3D12StreamlinePresenter::WaitForGpuIdle()
@@ -2257,10 +2050,10 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
         }
 
         WaitForGpuIdle();
+        m_lastFrameTimeQpc = 0;
         m_dlssNr.Shutdown([this]() { WaitForGpuIdle(); });
         m_nrLinearOut.Reset();
         DestroyFsrUpscalerContext();
-        DestroyFsrReactiveResources(true);
         DestroyUpscalerSemaphores(gl);
         DestroySharedTextures(gl);
 
@@ -2344,7 +2137,8 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
         float& outJitterY)
     {
         const float ratio = (renderW > 0) ? (static_cast<float>(displayW) / static_cast<float>(renderW)) : 1.0f;
-        const int phaseCount = std::clamp(static_cast<int>(std::ceil(8.0f * ratio * ratio)), 8, 64);
+        // Match AMD ffxFsr3UpscalerGetJitterPhaseCount: ceil(8 * ratio^2) = 72 at 3.0x Ultra Perf
+        const int phaseCount = std::clamp(static_cast<int>(std::ceil(8.0f * ratio * ratio)), 8, 72);
         const uint32_t idx = static_cast<uint32_t>((frameIndex % static_cast<uint64_t>(phaseCount)) + 1u);
         outJitterX = Halton(idx, 2) - 0.5f;
         outJitterY = Halton(idx, 3) - 0.5f;
@@ -2548,19 +2342,21 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
         }
 
         // 2. Discontinuity / resolution-change / menu-stall temporal reset check
+        const sl::float4x4 curViewToWorld = cam.valid ? ToSlMat(cam.invView) : sl::float4x4{};
+        const float curFwd[3] = { -curViewToWorld[2].x, -curViewToWorld[2].y, -curViewToWorld[2].z };
         bool reset = !m_upHasPrevCam ||
                      (activeBackend != m_lastUpBackend) ||
                      (renderW != m_lastUpRenderW) ||
-                     (renderH != m_lastUpRenderH) ||
-                     (cam.isInterior != m_upPrevIsInterior) ||
-                     (frameDeltaMs > 100.0f);
-        if (m_upHasPrevCam && cam.valid)
+                     (renderH != m_lastUpRenderH);
+        if (!reset && cam.valid)
         {
-            const float dx = cam.eyePos[0] - m_upPrevCamPos[0];
-            const float dy = cam.eyePos[1] - m_upPrevCamPos[1];
-            const float dz = cam.eyePos[2] - m_upPrevCamPos[2];
-            if (dx * dx + dy * dy + dz * dz > 500.0f * 500.0f)
-                reset = true;
+            reset = ShouldResetCameraTemporal(
+                m_upHasPrevCam, cam.isInterior, m_upPrevIsInterior,
+                cam.eyePos, m_upPrevCamPos, curFwd, m_upPrevCamFwd, frameDeltaMs);
+        }
+        else if (frameDeltaMs > 500.0f)
+        {
+            reset = true;
         }
 
         // 3. Record D3D12 upscaler command list
@@ -2655,11 +2451,15 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
                 if (g_sl.getNewFrameToken(frameToken, &thisFrame) == sl::Result::eOk && frameToken)
                 {
                     m_curFrameToken = frameToken;
-                    if (m_activeBackend == 1 && g_sl.pclSetMarker)
+                    if (m_activeBackend == 1)
                     {
-                        g_sl.pclSetMarker(sl::PCLMarker::eSimulationStart, *frameToken);
-                        g_sl.pclSetMarker(sl::PCLMarker::eSimulationEnd, *frameToken);
-                        g_sl.pclSetMarker(sl::PCLMarker::eRenderSubmitStart, *frameToken);
+                        if (g_sl.reflexSleep) g_sl.reflexSleep(*frameToken);
+                        if (g_sl.pclSetMarker)
+                        {
+                            g_sl.pclSetMarker(sl::PCLMarker::eSimulationStart, *frameToken);
+                            g_sl.pclSetMarker(sl::PCLMarker::eSimulationEnd, *frameToken);
+                            g_sl.pclSetMarker(sl::PCLMarker::eRenderSubmitStart, *frameToken);
+                        }
                     }
                 }
             }
@@ -2706,7 +2506,7 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
                 sl::Constants consts{};
                 if (cam.valid)
                 {
-                    consts.cameraViewToClip = ToSlMat(cam.proj);
+                    consts.cameraViewToClip = ToSlProjMat(cam.proj, cam.depthInverted);
                     sl::matrixFullInvert(consts.clipToCameraView, consts.cameraViewToClip);
 
                     sl::float4x4 viewToWorld = ToSlMat(cam.invView);
@@ -2718,7 +2518,7 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
                     if (m_upHasPrevCam && !reset)
                     {
                         sl::float4x4 prevV2W = ToSlMat(m_upPrevViewToWorld);
-                        sl::float4x4 prevV2C = ToSlMat(m_upPrevViewToClip);
+                        sl::float4x4 prevV2C = ToSlProjMat(m_upPrevViewToClip, cam.depthInverted);
                         sl::float4x4 camToPrevCam{};
                         sl::calcCameraToPrevCamera(camToPrevCam, viewToWorld, prevV2W);
                         sl::float4x4 clipToPrevCam{};
@@ -2746,13 +2546,15 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
                     consts.cameraPos   = sl::float3(0, 0, 0);
                 }
 
+                // Verified empirically on OpenMW 0.51.0: projection shifts clip.xy by (+2*jx/W, -2*jy/H),
+                // and Streamline's sl.dlss expects (+jitterPxX, +jitterPxY) matching FSR 3.1.
                 consts.jitterOffset = sl::float2(jitterPxX, jitterPxY);
                 consts.cameraPinholeOffset = sl::float2(0.0f, 0.0f);
                 consts.mvecScale = sl::float2(1.0f, 1.0f);
                 consts.cameraNear = cam.nearPlane;
                 consts.cameraFar = cam.farPlane;
                 consts.cameraFOV = cam.fovRad;
-                consts.cameraAspectRatio = static_cast<float>(m_width) / static_cast<float>(m_height);
+                consts.cameraAspectRatio = ComputeProjAspect(cam.proj, m_width, m_height);
                 consts.depthInverted = cam.depthInverted ? sl::Boolean::eTrue : sl::Boolean::eFalse;
                 consts.cameraMotionIncluded = sl::Boolean::eTrue;
                 consts.motionVectors3D = sl::Boolean::eFalse;
@@ -2788,73 +2590,10 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
         }
         else if (activeBackend == UpscalerBackend::Fsr31 && m_fsrSrSupported)
         {
-            if (EnsureFsrUpscalerContext(m_width, m_height, cam.depthInverted))
+            if (EnsureFsrUpscalerContext(m_width, m_height, cam.depthInverted, settings.linearHdr))
             {
                 const float nearP = std::max(cam.nearPlane, 0.1f);
                 const float farP = std::max(cam.farPlane, nearP + 1.0f);
-
-                bool hasReactiveMask = false;
-                if (EnsureFsrReactiveResources())
-                {
-                    const uint32_t outPing = 1u - m_fsrHistPing;
-                    const bool validPrev = m_fsrHistValid && !reset &&
-                                           m_fsrPrevRenderW == renderW && m_fsrPrevRenderH == renderH;
-
-                    Transition(m_upCmdList.Get(), m_fsrHistTex[outPing].Get(),
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                    Transition(m_upCmdList.Get(), m_fsrReactiveTex.Get(),
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-
-                    ID3D12DescriptorHeap* rHeaps[] = { m_fsrReactiveHeap.Get() };
-                    m_upCmdList->SetDescriptorHeaps(1, rHeaps);
-                    m_upCmdList->SetComputeRootSignature(m_fsrReactiveRootSig.Get());
-                    m_upCmdList->SetPipelineState(m_fsrReactivePso.Get());
-
-                    struct FsrReactiveConsts
-                    {
-                        uint32_t renderW;
-                        uint32_t renderH;
-                        uint32_t prevRenderW;
-                        uint32_t prevRenderH;
-                        uint32_t depthInverted;
-                        uint32_t hasPrev;
-                        float nearPlane;
-                        float farPlane;
-                        float emaAlpha;
-                        float invHistW;
-                        float invHistH;
-                    } rc{};
-                    rc.renderW = static_cast<uint32_t>(renderW);
-                    rc.renderH = static_cast<uint32_t>(renderH);
-                    rc.prevRenderW = static_cast<uint32_t>(m_fsrPrevRenderW);
-                    rc.prevRenderH = static_cast<uint32_t>(m_fsrPrevRenderH);
-                    rc.depthInverted = cam.depthInverted ? 1u : 0u;
-                    rc.hasPrev = validPrev ? 1u : 0u;
-                    rc.nearPlane = nearP;
-                    rc.farPlane = farP;
-                    rc.emaAlpha = std::clamp(1.0f - std::exp(-std::clamp(frameDeltaMs, 0.5f, 100.0f) / 100.0f), 0.015f, 0.45f);
-                    rc.invHistW = 1.0f / static_cast<float>(m_width);
-                    rc.invHistH = 1.0f / static_cast<float>(m_height);
-
-                    D3D12_GPU_DESCRIPTOR_HANDLE rGpuH = m_fsrReactiveHeap->GetGPUDescriptorHandleForHeapStart();
-                    rGpuH.ptr += static_cast<UINT64>(slot * 2u + outPing) * 6ull * m_upPostDescStride;
-                    m_upCmdList->SetComputeRoot32BitConstants(0, 11, &rc, 0);
-                    m_upCmdList->SetComputeRootDescriptorTable(1, rGpuH);
-                    m_upCmdList->Dispatch(static_cast<UINT>((renderW + 7) / 8), static_cast<UINT>((renderH + 7) / 8), 1);
-
-                    UavBarrier(m_upCmdList.Get(), m_fsrHistTex[outPing].Get());
-                    UavBarrier(m_upCmdList.Get(), m_fsrReactiveTex.Get());
-                    Transition(m_upCmdList.Get(), m_fsrHistTex[outPing].Get(),
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                    Transition(m_upCmdList.Get(), m_fsrReactiveTex.Get(),
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-
-                    m_fsrHistPing = outPing;
-                    m_fsrHistValid = true;
-                    m_fsrPrevRenderW = renderW;
-                    m_fsrPrevRenderH = renderH;
-                    hasReactiveMask = true;
-                }
 
                 ffxDispatchDescUpscale dd{};
                 dd.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
@@ -2862,14 +2601,6 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
                 dd.color = ffxApiGetResourceDX12(srColorIn, FFX_API_RESOURCE_STATE_COMPUTE_READ);
                 dd.depth = ffxApiGetResourceDX12(sh.depthIn.d3dTex.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
                 dd.motionVectors = ffxApiGetResourceDX12(sh.mvecIn.d3dTex.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
-                if (hasReactiveMask)
-                {
-                    // Drive both reactive (resets accumulation) and transparencyAndComposition
-                    // (suppresses fNewLockIntensity & LumaInstability on moving zero-MV NPCs).
-                    FfxApiResource reactRes = ffxApiGetResourceDX12(m_fsrReactiveTex.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
-                    dd.reactive = reactRes;
-                    dd.transparencyAndComposition = reactRes;
-                }
                 dd.output = ffxApiGetResourceDX12(m_upscaledLinearOut.Get(), FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
                 dd.jitterOffset = { jitterPxX, jitterPxY };
                 dd.motionVectorScale = { static_cast<float>(renderW), static_cast<float>(renderH) };
@@ -2881,7 +2612,7 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
                 dd.preExposure = 1.0f;
                 dd.reset = reset;
                 dd.cameraNear = nearP;
-                dd.cameraFar = farP;
+                dd.cameraFar  = farP;
                 dd.cameraFovAngleVertical = std::clamp(cam.fovRad, 0.1f, 3.0f);
                 dd.viewSpaceToMetersFactor = 0.0142875f;
                 dd.flags = settings.linearHdr ? 0u : FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB;
@@ -2907,6 +2638,9 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
             m_upPrevCamPos[0] = cam.eyePos[0];
             m_upPrevCamPos[1] = cam.eyePos[1];
             m_upPrevCamPos[2] = cam.eyePos[2];
+            m_upPrevCamFwd[0] = curFwd[0];
+            m_upPrevCamFwd[1] = curFwd[1];
+            m_upPrevCamFwd[2] = curFwd[2];
             m_upPrevIsInterior = cam.isInterior;
             m_upHasPrevCam = true;
         }
@@ -3255,27 +2989,32 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
             LARGE_INTEGER nowQpc{};
             QueryPerformanceCounter(&nowQpc);
             float dtMs = 16.666f;
+            float rawDtMs = 16.666f;
             if (m_lastFrameTimeQpc != 0 && m_qpcFreq > 0)
             {
                 double dt = static_cast<double>(nowQpc.QuadPart - m_lastFrameTimeQpc) * 1000.0 / static_cast<double>(m_qpcFreq);
+                rawDtMs = static_cast<float>(dt);
                 dtMs = static_cast<float>(std::clamp(dt, 0.5, 100.0));
             }
             m_lastFrameTimeQpc = static_cast<uint64_t>(nowQpc.QuadPart);
 
-            bool reset = !m_hasPrevCam || (cam.valid && cam.isInterior != m_prevIsInterior);
-            if (cam.valid && m_hasPrevCam)
+            const sl::float4x4 fsrViewToWorld = cam.valid ? ToSlMat(cam.invView) : sl::float4x4{};
+            const float fsrCurFwd[3] = { -fsrViewToWorld[2].x, -fsrViewToWorld[2].y, -fsrViewToWorld[2].z };
+            bool reset = !m_hasPrevCam || (rawDtMs > 500.0f);
+            if (!reset && cam.valid)
             {
-                float dx = cam.eyePos[0] - m_prevCamPos[0];
-                float dy = cam.eyePos[1] - m_prevCamPos[1];
-                float dz = cam.eyePos[2] - m_prevCamPos[2];
-                if (dx * dx + dy * dy + dz * dz > 500.0f * 500.0f)
-                    reset = true;
+                reset = ShouldResetCameraTemporal(
+                    m_hasPrevCam, cam.isInterior, m_prevIsInterior,
+                    cam.eyePos, m_prevCamPos, fsrCurFwd, m_prevCamFwd, rawDtMs);
             }
             if (cam.valid)
             {
                 m_prevCamPos[0] = cam.eyePos[0];
                 m_prevCamPos[1] = cam.eyePos[1];
                 m_prevCamPos[2] = cam.eyePos[2];
+                m_prevCamFwd[0] = fsrCurFwd[0];
+                m_prevCamFwd[1] = fsrCurFwd[1];
+                m_prevCamFwd[2] = fsrCurFwd[2];
                 m_prevIsInterior = cam.isInterior;
                 m_hasPrevCam = true;
             }
@@ -3327,8 +3066,10 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
                 prep.motionVectorScale = { static_cast<float>(fgDepthW), static_cast<float>(fgDepthH) };
                 prep.frameTimeDelta = dtMs;
                 prep.reset = reset;
-                prep.cameraNear = cam.nearPlane;
-                prep.cameraFar = cam.farPlane;
+                const float fgNearP = std::max(cam.nearPlane, 0.1f);
+                const float fgFarP  = std::max(cam.farPlane, fgNearP + 1.0f);
+                prep.cameraNear = cam.depthInverted ? fgFarP : fgNearP;
+                prep.cameraFar  = cam.depthInverted ? fgNearP : fgFarP;
                 prep.cameraFovAngleVertical = cam.fovRad;
                 prep.viewSpaceToMetersFactor = 0.0142875f;
                 prep.depth = ffxApiGetResourceDX12(fgDepthRes, FFX_API_RESOURCE_STATE_COMPUTE_READ);
@@ -3361,6 +3102,8 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
 
             m_fenceValues[bbIdx] = m_nextFenceValue++;
             m_cmdQueue->Signal(m_fence.Get(), m_fenceValues[bbIdx]);
+            if (upActiveThisFrame)
+                m_upRingFenceValues[upSlot] = m_fenceValues[bbIdx];
             if (m_upGpuSyncActive)
             {
                 const uint64_t waitVal = ++m_upD3dToGlVal;
@@ -3376,7 +3119,7 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
         // 5B. NVIDIA Streamline DLSS-G path (HDR10 and SDR)
         const bool fgRequested = (fg.mode == 1 && fg.multiplier >= 2) || (fg.mode == 2);
         const bool canRunFg = (m_activeBackend == 1) && m_slInitialized && m_dlssGSupported && frameToken &&
-                              fgRequested && cam.valid && haveFgDepthMvec;
+                              fgRequested && (fg.debugView == 0) && cam.valid && haveFgDepthMvec;
 
         if (m_activeBackend == 1 && m_slInitialized && frameToken)
         {
@@ -3398,15 +3141,29 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
                 }
             }
 
+            // Track inter-frame wall time for DLSS-G stall/loading-screen reset detection
+            LARGE_INTEGER nowSlQpc{};
+            QueryPerformanceCounter(&nowSlQpc);
+            float slDtMs = 16.666f;
+            if (m_lastFrameTimeQpc != 0 && m_qpcFreq > 0)
+            {
+                slDtMs = static_cast<float>(static_cast<double>(nowSlQpc.QuadPart - m_lastFrameTimeQpc) * 1000.0 / static_cast<double>(m_qpcFreq));
+            }
+            m_lastFrameTimeQpc = static_cast<uint64_t>(nowSlQpc.QuadPart);
+
             // Keep previous-frame camera state fresh even when DLSS-SR already uploaded constants,
             // so toggling SR off mid-turn with DLSS-G on has zero stale-matrix frame!
             if (cam.valid && constantsAlreadySetByDlssSr)
             {
+                const sl::float4x4 v2w = ToSlMat(cam.invView);
                 std::memcpy(m_prevViewToWorld, cam.invView, sizeof(m_prevViewToWorld));
                 std::memcpy(m_prevViewToClip, cam.proj, sizeof(m_prevViewToClip));
                 m_prevCamPos[0] = cam.eyePos[0];
                 m_prevCamPos[1] = cam.eyePos[1];
                 m_prevCamPos[2] = cam.eyePos[2];
+                m_prevCamFwd[0] = -v2w[2].x;
+                m_prevCamFwd[1] = -v2w[2].y;
+                m_prevCamFwd[2] = -v2w[2].z;
                 m_prevIsInterior = cam.isInterior;
                 m_hasPrevCam = true;
             }
@@ -3414,29 +3171,24 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
             if (cam.valid && !constantsAlreadySetByDlssSr)
             {
                 sl::Constants consts{};
-                consts.cameraViewToClip = ToSlMat(cam.proj);
+                consts.cameraViewToClip = ToSlProjMat(cam.proj, cam.depthInverted);
                 sl::matrixFullInvert(consts.clipToCameraView, consts.cameraViewToClip);
 
                 sl::float4x4 viewToWorld = ToSlMat(cam.invView);
+                const float slCurFwd[3] = { -viewToWorld[2].x, -viewToWorld[2].y, -viewToWorld[2].z };
                 consts.cameraRight = sl::float3(viewToWorld[0].x, viewToWorld[0].y, viewToWorld[0].z);
                 consts.cameraUp    = sl::float3(viewToWorld[1].x, viewToWorld[1].y, viewToWorld[1].z);
-                consts.cameraFwd   = sl::float3(-viewToWorld[2].x, -viewToWorld[2].y, -viewToWorld[2].z);
+                consts.cameraFwd   = sl::float3(slCurFwd[0], slCurFwd[1], slCurFwd[2]);
                 consts.cameraPos   = sl::float3(cam.eyePos[0], cam.eyePos[1], cam.eyePos[2]);
 
-                bool reset = !m_hasPrevCam || (cam.isInterior != m_prevIsInterior);
-                if (m_hasPrevCam)
-                {
-                    float dx = cam.eyePos[0] - m_prevCamPos[0];
-                    float dy = cam.eyePos[1] - m_prevCamPos[1];
-                    float dz = cam.eyePos[2] - m_prevCamPos[2];
-                    if (dx * dx + dy * dy + dz * dz > 500.0f * 500.0f)
-                        reset = true;
-                }
+                const bool reset = ShouldResetCameraTemporal(
+                    m_hasPrevCam, cam.isInterior, m_prevIsInterior,
+                    cam.eyePos, m_prevCamPos, slCurFwd, m_prevCamFwd, slDtMs);
 
                 if (m_hasPrevCam && !reset)
                 {
                     sl::float4x4 prevV2W = ToSlMat(m_prevViewToWorld);
-                    sl::float4x4 prevV2C = ToSlMat(m_prevViewToClip);
+                    sl::float4x4 prevV2C = ToSlProjMat(m_prevViewToClip, cam.depthInverted);
                     sl::float4x4 camToPrevCam{};
                     sl::calcCameraToPrevCamera(camToPrevCam, viewToWorld, prevV2W);
                     sl::float4x4 clipToPrevCam{};
@@ -3456,6 +3208,9 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
                 m_prevCamPos[0] = cam.eyePos[0];
                 m_prevCamPos[1] = cam.eyePos[1];
                 m_prevCamPos[2] = cam.eyePos[2];
+                m_prevCamFwd[0] = slCurFwd[0];
+                m_prevCamFwd[1] = slCurFwd[1];
+                m_prevCamFwd[2] = slCurFwd[2];
                 m_prevIsInterior = cam.isInterior;
                 m_hasPrevCam = true;
 
@@ -3465,7 +3220,7 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
                 consts.cameraNear = cam.nearPlane;
                 consts.cameraFar = cam.farPlane;
                 consts.cameraFOV = cam.fovRad;
-                consts.cameraAspectRatio = static_cast<float>(m_width) / static_cast<float>(m_height);
+                consts.cameraAspectRatio = ComputeProjAspect(cam.proj, m_width, m_height);
                 consts.depthInverted = cam.depthInverted ? sl::Boolean::eTrue : sl::Boolean::eFalse;
                 consts.cameraMotionIncluded = sl::Boolean::eTrue;
                 consts.motionVectors3D = sl::Boolean::eFalse;
@@ -3577,6 +3332,8 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
 
         m_fenceValues[bbIdx] = m_nextFenceValue++;
         m_cmdQueue->Signal(m_fence.Get(), m_fenceValues[bbIdx]);
+        if (upActiveThisFrame)
+            m_upRingFenceValues[upSlot] = m_fenceValues[bbIdx];
         if (m_upGpuSyncActive)
         {
             const uint64_t waitVal = ++m_upD3dToGlVal;

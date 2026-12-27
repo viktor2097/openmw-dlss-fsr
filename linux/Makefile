@@ -52,7 +52,6 @@ OUR_OBJS := $(patsubst %.cpp,$(OBJ_DIR)/our_%.o,$(notdir $(OUR_SRCS)))
 
 SPV_HDRS := \
     $(GEN_DIR)/up_post_comp_spv.hpp \
-    $(GEN_DIR)/fsr_reactive_comp_spv.hpp \
     $(GEN_DIR)/composite_vert_spv.hpp \
     $(GEN_DIR)/composite_frag_spv.hpp \
     $(GEN_DIR)/fg_ui_overlay_frag_spv.hpp
@@ -71,9 +70,6 @@ $(FFX_STAMP): $(LINUX_DIR)/tools/compile_ffx_shaders.py | $(FFX_SHD)
 
 $(GEN_DIR)/up_post_comp_spv.hpp: $(LINUX_DIR)/shaders/up_post.comp | $(GEN_DIR)
 	$(GLSLANG) -V --vn kUpPostCompSpv $< -o $@
-
-$(GEN_DIR)/fsr_reactive_comp_spv.hpp: $(LINUX_DIR)/shaders/fsr_reactive.comp | $(GEN_DIR)
-	$(GLSLANG) -V --vn kFsrReactiveCompSpv $< -o $@
 
 $(GEN_DIR)/composite_vert_spv.hpp: $(LINUX_DIR)/shaders/composite.vert | $(GEN_DIR)
 	$(GLSLANG) -V --vn kCompositeVertSpv $< -o $@

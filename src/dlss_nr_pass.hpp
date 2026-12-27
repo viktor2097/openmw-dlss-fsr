@@ -36,6 +36,8 @@ namespace omwfg
         DlssNrPass(const DlssNrPass&) = delete;
         DlssNrPass& operator=(const DlssNrPass&) = delete;
 
+        static constexpr uint32_t kMaxRingSlots = 3;
+
         // Fast cached check for nvngx_dlssnr.dll in <pluginDir>\streamline\ or <pluginDir>\.
         bool HasDll(const std::wstring& pluginDir);
 
@@ -98,7 +100,6 @@ namespace omwfg
         void ReleaseFeatureOnly();
         void UnloadRuntime();
 
-        static constexpr uint32_t kMaxRingSlots = 2;
         static constexpr int kMaxPasses = 3;
 
         // Cached DLL discovery

@@ -1450,8 +1450,8 @@ void CSResolve(uint3 tid : SV_DispatchThreadID)
             m_texW = 0;
             m_texH = 0;
         }
-        m_tsSlotWritten[0] = false;
-        m_tsSlotWritten[1] = false;
+        for (uint32_t i = 0; i < kMaxRingSlots; ++i)
+            m_tsSlotWritten[i] = false;
         m_lastGpuMs = 0.0;
         m_active = false;
         m_hasPendingTuning = false;

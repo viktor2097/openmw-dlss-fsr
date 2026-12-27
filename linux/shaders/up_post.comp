@@ -40,7 +40,10 @@ void main()
     if (pc.debugView == 0u)
     {
         vec3 up = texelFetch(uUpscaled, ivec2(tid), 0).rgb;
-        imageStore(uOut, ivec2(tid), vec4(encodeOut(up), 1.0));
+        // Preserve sanitized upstream alpha (e.g. VAIO cloud occlusion for downstream godrays)
+        float rawA = textureLod(uColorIn, uvRender, 0.0).a;
+        float alpha = (rawA >= -65504.0 && rawA <= 65504.0) ? rawA : 1.0;
+        imageStore(uOut, ivec2(tid), vec4(encodeOut(up), alpha));
         return;
     }
 

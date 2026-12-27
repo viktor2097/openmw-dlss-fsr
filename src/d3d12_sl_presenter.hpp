@@ -58,6 +58,7 @@ namespace omwfg
         PFNGLBLENDFUNCSEPARATEPROC glBlendFuncSeparate = nullptr;
         PFNGLGETUNIFORMLOCATIONPROC glGetUniformLocation = nullptr;
         PFNGLGETUNIFORMIVPROC glGetUniformiv = nullptr;
+        void(APIENTRY* glUniform1i)(GLint, GLint) = nullptr;
         PFNGLUNIFORM1FPROC glUniform1f = nullptr;
         PFNGLUNIFORM2FPROC glUniform2f = nullptr;
 
@@ -198,7 +199,7 @@ namespace omwfg
             float& outJitterX,
             float& outJitterY);
 
-        void ResetUpscalerHistory() { m_upHasPrevCam = false; m_fsrHistValid = false; m_dlssNr.ResetHistory(); }
+        void ResetUpscalerHistory() { m_upHasPrevCam = false; m_dlssNr.ResetHistory(); }
         void SetVisible(bool visible);
 
         bool ExecuteUpscale(
@@ -248,10 +249,8 @@ namespace omwfg
         void DestroySharedTextures(const GlProcs* gl);
         void CreateUpscalerSemaphores(const GlProcs& gl);
         void DestroyUpscalerSemaphores(const GlProcs* gl);
-        bool EnsureFsrUpscalerContext(int displayW, int displayH, bool depthInverted);
+        bool EnsureFsrUpscalerContext(int displayW, int displayH, bool depthInverted, bool linearHdr);
         void DestroyFsrUpscalerContext();
-        bool EnsureFsrReactiveResources();
-        void DestroyFsrReactiveResources(bool destroyPipeline);
         bool EnsureFsrFgContext(bool depthInverted, bool hdrColor);
         void DestroyFsrFgContext();
         void WaitForGpuIdle();
@@ -341,7 +340,9 @@ namespace omwfg
         GLuint m_glReadFbo = 0;
 
         // Unified Super Resolution (DLSS-SR + AMD FSR 3.1.6) resources on the same D3D12 device
-        static constexpr uint32_t kUpRingSize = 2;
+        // Match swapchain kBufferCount (3) so in-flight DLSS-G/FSR3-FG frames never race on depthIn/mvecIn.
+        static constexpr uint32_t kUpRingSize = kBufferCount;
+        static_assert(DlssNrPass::kMaxRingSlots == kUpRingSize, "DlssNrPass ring slots must match kUpRingSize");
         struct UpSharedSlot
         {
             SharedTexturePair colorIn;    // RGBA16F
@@ -360,17 +361,6 @@ namespace omwfg
         Microsoft::WRL::ComPtr<ID3D12PipelineState> m_upPostPso;
         Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> m_upPostHeap;
         uint32_t m_upPostDescStride = 0;
-
-        // Lazy-allocated FSR 3.1 SR dynamic-object EMA reactive mask (0 VRAM/GPU cost when DLSS-SR active)
-        Microsoft::WRL::ComPtr<ID3D12RootSignature> m_fsrReactiveRootSig;
-        Microsoft::WRL::ComPtr<ID3D12PipelineState> m_fsrReactivePso;
-        Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> m_fsrReactiveHeap;
-        Microsoft::WRL::ComPtr<ID3D12Resource> m_fsrHistTex[2]; // RGBA16F ping-pong EMA history
-        Microsoft::WRL::ComPtr<ID3D12Resource> m_fsrReactiveTex; // R8_UNORM reactive & T&C mask
-        uint32_t m_fsrHistPing = 0;
-        bool m_fsrHistValid = false;
-        int m_fsrPrevRenderW = 0;
-        int m_fsrPrevRenderH = 0;
 
         // Zero-stall GL_EXT_semaphore_win32 <-> ID3D12Fence sync for ExecuteUpscale
         bool m_upGpuSyncActive = false;
@@ -401,11 +391,14 @@ namespace omwfg
         bool m_appliedDlssSrHdr = true;
         void* m_ffxUpscaleCtx = nullptr;
         bool m_ffxUpscaleDepthInv = true;
+        bool m_ffxUpscaleLinearHdr = true;
         bool m_upHasPrevCam = false;
         float m_upPrevCamPos[3]{};
+        float m_upPrevCamFwd[3]{ 0.0f, 0.0f, -1.0f };
         bool m_upPrevIsInterior = false;
         float m_upPrevViewToWorld[16]{};
         float m_upPrevViewToClip[16]{};
+        float m_prevCamFwd[3]{ 0.0f, 0.0f, -1.0f };
 
         // Streamline dynamic module handle
         HMODULE m_slModule = nullptr;

@@ -307,16 +307,12 @@ namespace omwlinux
         VkSampler m_linearSampler = VK_NULL_HANDLE;
         VkSampler m_nearestSampler = VK_NULL_HANDLE;
 
-        // Upscaler post-compute & FSR reactive-mask compute pipelines
+        // Upscaler post-compute pipeline
         VkDescriptorSetLayout m_upPostDescLayout = VK_NULL_HANDLE;
         VkPipelineLayout m_upPostPipeLayout = VK_NULL_HANDLE;
         VkPipeline m_upPostPipeline = VK_NULL_HANDLE;
-        VkDescriptorSetLayout m_fsrReactiveDescLayout = VK_NULL_HANDLE;
-        VkPipelineLayout m_fsrReactivePipeLayout = VK_NULL_HANDLE;
-        VkPipeline m_fsrReactivePipeline = VK_NULL_HANDLE;
         VkDescriptorPool m_descPool = VK_NULL_HANDLE;
         VkDescriptorSet m_upPostDescSet = VK_NULL_HANDLE;
-        VkDescriptorSet m_fsrReactiveDescSets[2]{};
 
         // Composite pass (writes swapchain + hudless) & FG UI overlay pass
         VkRenderPass m_compRenderPass = VK_NULL_HANDLE;
@@ -338,15 +334,6 @@ namespace omwlinux
         SharedImage m_upMvecIn{};
         SharedImage m_upDisplayOut{};
         SharedImage m_upscaledLinear{}; // Internal VK storage image written by DLSS/FSR
-
-        // Lazy FSR 3.1.4 SR dynamic-object reactive mask resources (zero VRAM cost on DLSS-SR)
-        SharedImage m_fsrHistory[2]{};
-        SharedImage m_fsrReactiveMask{};
-        uint32_t m_fsrHistIdx = 0;
-        bool m_fsrReactiveReady = false;
-        bool m_fsrHasPrevFrame = false;
-        uint32_t m_fsrPrevRenderW = 0;
-        uint32_t m_fsrPrevRenderH = 0;
 
         // Present / FG images (windowed mode)
         SharedImage m_presScene{};
@@ -404,6 +391,7 @@ namespace omwlinux
         // Temporal history & handoff state
         bool m_upHasPrevCam = false;
         float m_upPrevCamPos[3]{};
+        float m_upPrevCamFwd[3]{ 0.0f, 0.0f, -1.0f };
         bool m_upPrevIsInterior = false;
         UpscalerBackend m_lastUpBackend = UpscalerBackend::Off;
         bool m_upRanThisFrame = false;
@@ -415,6 +403,7 @@ namespace omwlinux
 
         bool m_fgHasPrevCam = false;
         float m_fgPrevCamPos[3]{};
+        float m_fgPrevCamFwd[3]{ 0.0f, 0.0f, -1.0f };
         float m_fgPrevViewToWorld[16]{};
         float m_fgPrevViewToClip[16]{};
         bool m_fgPrevIsInterior = false;
