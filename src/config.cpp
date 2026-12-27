@@ -8,11 +8,15 @@
 #endif
 #include <windows.h>
 
+#include <algorithm>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <mutex>
 #include <share.h>
+#include <string>
 
 extern HMODULE g_selfModule;
 
@@ -52,6 +56,79 @@ namespace omwhdr
         if (len == 0)
             return std::filesystem::current_path();
         return std::filesystem::path(buf).parent_path();
+    }
+
+    int ReadSavedFgBackendFromShadersYaml()
+    {
+        std::filesystem::path docsDir;
+        HKEY hKey = nullptr;
+        if (RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders",
+                0, KEY_READ, &hKey) == ERROR_SUCCESS)
+        {
+            wchar_t raw[MAX_PATH * 2]{};
+            DWORD rawBytes = sizeof(raw);
+            DWORD type = 0;
+            if (RegQueryValueExW(hKey, L"Personal", nullptr, &type, reinterpret_cast<LPBYTE>(raw), &rawBytes) == ERROR_SUCCESS &&
+                (type == REG_SZ || type == REG_EXPAND_SZ))
+            {
+                wchar_t expanded[MAX_PATH * 2]{};
+                if (ExpandEnvironmentStringsW(raw, expanded, static_cast<DWORD>(std::size(expanded))) > 0)
+                    docsDir = expanded;
+            }
+            RegCloseKey(hKey);
+        }
+        if (docsDir.empty())
+        {
+            wchar_t prof[MAX_PATH * 2]{};
+            if (GetEnvironmentVariableW(L"USERPROFILE", prof, static_cast<DWORD>(std::size(prof))) > 0)
+                docsDir = std::filesystem::path(prof) / L"Documents";
+        }
+        if (docsDir.empty())
+            return 0;
+
+        const auto yamlPath = docsDir / L"My Games" / L"OpenMW" / L"shaders.yaml";
+        FILE* f = _wfsopen(yamlPath.c_str(), L"r", _SH_DENYNO);
+        if (!f)
+            return 0;
+
+        char line[512]{};
+        bool inSection = false;
+        int sectionIndent = -1;
+        int result = 0;
+        while (std::fgets(line, static_cast<int>(sizeof(line)), f))
+        {
+            int indent = 0;
+            while (line[indent] == ' ') ++indent;
+            const char* p = line + indent;
+            if (*p == '\0' || *p == '\r' || *p == '\n' || *p == '#')
+                continue;
+
+            if (!inSection)
+            {
+                if (std::strncmp(p, "omw_dlss_fsr:", 13) == 0)
+                {
+                    inSection = true;
+                    sectionIndent = indent;
+                }
+            }
+            else
+            {
+                if (indent <= sectionIndent)
+                    break;
+                if (std::strncmp(p, "uFgBackend:", 11) == 0)
+                {
+                    char* endPtr = nullptr;
+                    const long val = std::strtol(p + 11, &endPtr, 10);
+                    if (endPtr != p + 11)
+                        result = std::clamp(static_cast<int>(val), 0, 2);
+                    break;
+                }
+            }
+        }
+        std::fclose(f);
+        return result;
     }
 
     void InitLogging(bool verbose)

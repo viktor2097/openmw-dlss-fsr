@@ -2300,6 +2300,14 @@ namespace
             cam.fg.mode = 0;
         const GLuint fgDepthTex = g_state.upMetaRanThisFrame ? g_state.upDepthTex : 0;
         const GLuint fgMvecTex  = g_state.upMetaRanThisFrame ? g_state.upMvecTex  : 0;
+        static bool s_savedFgBackendRead = false;
+        if (!s_savedFgBackendRead)
+        {
+            s_savedFgBackendRead = true;
+            g_state.lastCam.fg.backend = omwhdr::ReadSavedFgBackendFromShadersYaml();
+            if (!g_state.upMetaRanThisFrame)
+                cam.fg.backend = g_state.lastCam.fg.backend;
+        }
         const int desiredBackend = cam.fg.backend;
 
         // Kick off / poll non-blocking D3D12 + Streamline initialization from frame 1 while OpenMW

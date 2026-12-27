@@ -225,6 +225,7 @@ namespace
         bool isOpenMw = false;
         bool glLoaded = false;
         bool glSwapIntervalDisabled = false;
+        bool savedFgBackendRead = false;
         bool iatHooked = false;
         HGLRC mainContext = nullptr;
 
@@ -2069,6 +2070,12 @@ namespace
 
         const bool hdrOutput = g_state.sawTrueHdrThisFrame && g_state.displayHdrActive;
 
+        if (!g_state.savedFgBackendRead)
+        {
+            g_state.savedFgBackendRead = true;
+            if (!g_state.upMetaRanThisFrame)
+                g_state.lastCam.fg.backend = omwhdr::ReadSavedFgBackendFromShadersYaml();
+        }
         omwfg::CameraMeta cam = g_state.upMetaRanThisFrame ? g_state.lastCam : omwfg::CameraMeta{};
         if (!g_state.upMetaRanThisFrame)
         {
