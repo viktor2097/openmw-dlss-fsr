@@ -102,7 +102,11 @@ namespace omwlinux
             float scenePaperWhiteNits,
             float frameDeltaMs,
             const CameraMeta& cam,
-            const FgSettings& fg);
+            const FgSettings& fg,
+            bool uiGamma22 = true);
+
+        bool HasDirectUpscaleOutput() const { return m_upRanThisFrame && m_upDirectToPresent; }
+        bool BlitDirectOutputToGlFbo(const GlInteropProcs& gl, GLuint dstDrawFbo);
 
         bool IsInitialized() const { return m_initialized; }
         bool IsWindowed() const { return m_windowed && m_swapchain != VK_NULL_HANDLE; }

@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <string>
 #include <unordered_map>
@@ -1545,7 +1546,10 @@ namespace
         const reshade::api::pipeline_subobject* subobjects)
     {
         if (device->get_api() != reshade::api::device_api::opengl) return false;
-        thread_local std::string patchedVert, patchedFrag;
+        // Stable per-subobject storage: OpenMW 0.52+ links multiple shaders per stage
+        // (e.g. objects.vert + lib/core/vertex.glsl, or objects.frag + lighting_fragment.glsl).
+        thread_local std::deque<std::string> patchedStorage;
+        patchedStorage.clear();
         bool modified = false;
 
         for (uint32_t i = 0; i < subobject_count; ++i)
@@ -1557,7 +1561,6 @@ namespace
             if (!sh || !sh->code || sh->code_size == 0) continue;
 
             const bool isVert = (subobjects[i].type == reshade::api::pipeline_subobject_type::vertex_shader);
-            std::string& dst = isVert ? patchedVert : patchedFrag;
             const std::string_view src(static_cast<const char*>(sh->code), sh->code_size);
 
             std::string cur;
@@ -1608,9 +1611,9 @@ namespace
             }
 
             if (!changed) continue;
-            dst = std::move(cur);
-            sh->code = dst.data();
-            sh->code_size = dst.size();
+            patchedStorage.emplace_back(std::move(cur));
+            sh->code = patchedStorage.back().data();
+            sh->code_size = patchedStorage.back().size();
             modified = true;
         }
         return modified;

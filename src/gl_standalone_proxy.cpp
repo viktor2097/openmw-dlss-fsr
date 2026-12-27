@@ -282,7 +282,7 @@ namespace
         bool boundFboIsMainSceneColor = false;
         bool boundFboIsFirstPerson = false;
         bool boundFboIsPingPong = false;
-        int  mainSceneSamples = 1;
+        int  boundFboSamples = 1;
         bool warnedTrueHdrOrder = false;
 
         // Per-object rigid & CPU-skinned motion vectors
@@ -317,9 +317,13 @@ namespace
         // Zero-reallocation L1-friendly flat lookup tables (direct-indexed by GL ID)
         std::array<ProgramInfo, kMaxFlatPrograms> programsFlat{};
         std::unordered_map<GLuint, ProgramInfo> programsOverflow;
-        // 0 = unknown, 1 = other, 2 = isMainScene, 3 = isPostPingPong
-        std::array<uint8_t, kMaxFlatFbos> fboClassFlat{};
-        std::unordered_map<GLuint, uint8_t> fboClassOverflow;
+        struct CachedFboInfo
+        {
+            uint8_t tag = 0;     // 0=unknown, 1=other, 2=mainDepthOnly, 3=postPingPong, 4=firstPerson, 5=mainColor
+            uint8_t samples = 1; // per-FBO sample count (e.g. 4 for MSAA mainSceneFbo, 1 for opaqueFbo)
+        };
+        std::array<CachedFboInfo, kMaxFlatFbos> fboClassFlat{};
+        std::unordered_map<GLuint, CachedFboInfo> fboClassOverflow;
         std::unordered_set<GLuint> sceneColorTextures;
         std::unordered_set<GLuint> pingPongColorTextures;
 
@@ -428,14 +432,14 @@ namespace
 
     inline void ClearFboCache()
     {
-        g_state.fboClassFlat.fill(0);
+        g_state.fboClassFlat.fill({});
         g_state.fboClassOverflow.clear();
     }
 
     inline void EraseFboCache(GLuint fbo)
     {
         if (fbo < kMaxFlatFbos)
-            g_state.fboClassFlat[fbo] = 0;
+            g_state.fboClassFlat[fbo] = {};
         else
             g_state.fboClassOverflow.erase(fbo);
     }
@@ -1153,19 +1157,19 @@ namespace
         }
     }
 
-    // Returns 1=other, 2=mainSceneDepthOnly, 3=postPingPong, 4=firstPersonMainScene, 5=mainSceneColor
-    uint8_t ClassifyBoundDrawFbo(GLuint fbo)
+    // Returns tag: 1=other, 2=mainSceneDepthOnly, 3=postPingPong, 4=firstPersonMainScene, 5=mainSceneColor
+    ProxyState::CachedFboInfo ClassifyBoundDrawFbo(GLuint fbo)
     {
         if (fbo == 0 || fbo == g_state.hdrSceneFbo || fbo == g_state.uiOverlayFbo || fbo == g_state.sdrReadFbo ||
             fbo == g_state.auxSrcFbo || fbo == g_state.auxDstFbo || fbo == g_state.fpDepthFbo ||
             g_state.objMv.IsOwnFbo(fbo) ||
             !g_state.glLoaded || !g_state.gl.glGetFramebufferAttachmentParameteriv)
-            return 1u;
+            return { 1u, 1u };
 
         if (fbo < kMaxFlatFbos)
         {
-            const uint8_t cached = g_state.fboClassFlat[fbo];
-            if (cached != 0) return cached;
+            const auto cached = g_state.fboClassFlat[fbo];
+            if (cached.tag != 0) return cached;
         }
         else if (auto it = g_state.fboClassOverflow.find(fbo); it != g_state.fboClassOverflow.end())
         {
@@ -1233,7 +1237,7 @@ namespace
             g.glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &colorObj);
 
         if (objType == GL_NONE && colorType == GL_NONE)
-            return 1u;
+            return { 1u, 1u };
 
         const bool isDisplaySizedSkyRtt = (g_state.lastCam.valid && g_state.lastCam.depthInverted &&
                                            objType == GL_TEXTURE && depthInternalFmt == GL_DEPTH24_STENCIL8);
@@ -1270,18 +1274,17 @@ namespace
         }
 
         const bool isPrimaryColor = isPrimaryOrDepth && (colorType == GL_TEXTURE || colorType == GL_RENDERBUFFER) && colorObj > 0;
-        if (isPrimaryColor)
-            g_state.mainSceneSamples = (samples > 1) ? samples : 1;
-
         const bool isMain = isPrimaryOrDepth || isFirstPerson;
         const bool isPingPong = (!isMain && objType == GL_NONE && colorType == GL_TEXTURE && colorObj > 0 &&
                                  g_state.pingPongColorTextures.count(static_cast<GLuint>(colorObj)) > 0);
         const uint8_t tag = isFirstPerson ? 4u : (isPrimaryColor ? 5u : (isPrimaryOrDepth ? 2u : (isPingPong ? 3u : 1u)));
+        const uint8_t effSamples = static_cast<uint8_t>(std::clamp((samples > 1) ? samples : 1, 1, 64));
+        const ProxyState::CachedFboInfo info{ tag, effSamples };
         if (fbo < kMaxFlatFbos)
-            g_state.fboClassFlat[fbo] = tag;
+            g_state.fboClassFlat[fbo] = info;
         else
-            g_state.fboClassOverflow[fbo] = tag;
-        return tag;
+            g_state.fboClassOverflow[fbo] = info;
+        return info;
     }
 
     inline bool RefreshBoundFboIsMainScene()
@@ -1292,13 +1295,15 @@ namespace
             g_state.boundFboIsMainSceneColor = false;
             g_state.boundFboIsFirstPerson = false;
             g_state.boundFboIsPingPong = false;
+            g_state.boundFboSamples = 1;
             return false;
         }
-        const uint8_t cls = ClassifyBoundDrawFbo(g_state.logicalDrawFbo);
-        g_state.boundFboIsMainScene      = (cls == 2u || cls == 4u || cls == 5u);
-        g_state.boundFboIsMainSceneColor = (cls == 5u);
-        g_state.boundFboIsFirstPerson    = (cls == 4u);
-        g_state.boundFboIsPingPong       = (cls == 3u);
+        const ProxyState::CachedFboInfo cls = ClassifyBoundDrawFbo(g_state.logicalDrawFbo);
+        g_state.boundFboIsMainScene      = (cls.tag == 2u || cls.tag == 4u || cls.tag == 5u);
+        g_state.boundFboIsMainSceneColor = (cls.tag == 5u);
+        g_state.boundFboIsFirstPerson    = (cls.tag == 4u);
+        g_state.boundFboIsPingPong       = (cls.tag == 3u);
+        g_state.boundFboSamples          = (cls.samples > 1) ? static_cast<int>(cls.samples) : 1;
         return g_state.boundFboIsMainScene;
     }
 
@@ -1312,9 +1317,9 @@ namespace
         {
             const int cw = g_state.upscalerActiveThisFrame ? g_state.renderW : g_state.width;
             const int ch = g_state.upscalerActiveThisFrame ? g_state.renderH : g_state.height;
-            g_state.objMv.AttachToBoundMainSceneFbo(
+            g_state.objMv.ReenterIfAttachedFbo(
                 g_state.objMvGl, g_state.logicalDrawFbo, g_state.width, g_state.height,
-                g_state.mainSceneSamples, cw, ch, g_state.boundFboIsFirstPerson);
+                g_state.boundFboSamples, cw, ch, g_state.boundFboIsFirstPerson);
         }
         else
         {
@@ -2186,6 +2191,7 @@ namespace
         g_state.boundFboIsMainSceneColor = false;
         g_state.boundFboIsFirstPerson = false;
         g_state.boundFboIsPingPong = false;
+        g_state.boundFboSamples = 1;
         g_state.primaryDepthObj = 0;
         g_state.primaryColorRbo = 0;
         g_state.firstPersonFbo = 0;
@@ -2544,6 +2550,7 @@ namespace
                 g_state.boundFboIsMainSceneColor = false;
                 g_state.boundFboIsFirstPerson = false;
                 g_state.boundFboIsPingPong = false;
+                g_state.boundFboSamples = 1;
                 g_state.objMv.OnLeaveMainSceneFbo(g_state.objMvGl);
                 RestoreAppViewportIfScaled();
                 UploadSceneUniforms(g_state.currentProgram, false);
@@ -2643,14 +2650,26 @@ namespace
     inline omwmv::DrawPrepResult PrepareObjMvDraw(
         bool isDisplayList, GLuint listId, bool isNonIndexed, GLenum mode, GLsizei count, const void* indices)
     {
-        if (t_inInternal || g_state.inDisplayList ||
+        if (t_inInternal || g_state.inDisplayList || !g_state.objMvActiveThisFrame ||
             !(g_state.boundFboIsMainSceneColor || g_state.boundFboIsFirstPerson) ||
-            !g_state.objMv.IsAttachedOnBoundFbo())
+            g_state.logicalDrawFbo == 0)
             return {};
         ProgramInfo* info = GetProgramInfo(g_state.currentProgram);
         const bool writesObjMv = (info != nullptr) && ((info->flags & kProgObjMvFrag) != 0) && (info->prevMvpLoc >= 0);
-        float dummyMode = 0.0f;
         InternalGuard guard;
+        if (!g_state.objMv.IsAttachedOnBoundFbo())
+        {
+            if (!writesObjMv)
+                return {};
+            const int cw = g_state.upscalerActiveThisFrame ? g_state.renderW : g_state.width;
+            const int ch = g_state.upscalerActiveThisFrame ? g_state.renderH : g_state.height;
+            g_state.objMv.AttachToBoundMainSceneFbo(
+                g_state.objMvGl, g_state.logicalDrawFbo, g_state.width, g_state.height,
+                g_state.boundFboSamples, cw, ch, g_state.boundFboIsFirstPerson);
+            if (!g_state.objMv.IsAttachedOnBoundFbo())
+                return {};
+        }
+        float dummyMode = 0.0f;
         return g_state.objMv.PrepareMainSceneDraw(
             g_state.objMvGl,
             isDisplayList,
@@ -2733,6 +2752,24 @@ namespace
                 return;
         }
         g_state.gl.glDrawBuffers(n, bufs);
+    }
+
+    void APIENTRY Hook_glBlitFramebuffer(
+        GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1,
+        GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1,
+        GLbitfield mask, GLenum filter)
+    {
+        if (!t_inInternal && !g_state.inDisplayList && (mask & GL_COLOR_BUFFER_BIT) != 0 &&
+            g_state.objMv.VelocityTex() != 0 &&
+            (g_state.objMv.IsAttachedOnBoundFbo() || g_state.boundFboIsMainSceneColor || g_state.boundFboIsFirstPerson))
+        {
+            InternalGuard guard;
+            const auto blitGuard = g_state.objMv.BeginColorBlitGuard(g_state.objMvGl);
+            g_state.gl.glBlitFramebuffer(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter);
+            g_state.objMv.EndColorBlitGuard(g_state.objMvGl, blitGuard);
+            return;
+        }
+        g_state.gl.glBlitFramebuffer(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter);
     }
 
     void APIENTRY Hook_glUniformMatrix4fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value)
@@ -2858,6 +2895,8 @@ namespace
         if (PROC p = match("glBufferSubDataARB",                  g_state.ext.glBufferSubData,                     reinterpret_cast<PROC>(&Hook_glBufferSubData))) return p;
         if (PROC p = match("glDrawBuffers",                       g_state.gl.glDrawBuffers,                        reinterpret_cast<PROC>(&Hook_glDrawBuffers))) return p;
         if (PROC p = match("glDrawBuffersARB",                    g_state.gl.glDrawBuffers,                        reinterpret_cast<PROC>(&Hook_glDrawBuffers))) return p;
+        if (PROC p = match("glBlitFramebuffer",                   g_state.gl.glBlitFramebuffer,                    reinterpret_cast<PROC>(&Hook_glBlitFramebuffer))) return p;
+        if (PROC p = match("glBlitFramebufferEXT",                g_state.gl.glBlitFramebuffer,                    reinterpret_cast<PROC>(&Hook_glBlitFramebuffer))) return p;
         if (PROC p = match("glUniformMatrix4fv",                  g_state.ext.glUniformMatrix4fv,                  reinterpret_cast<PROC>(&Hook_glUniformMatrix4fv))) return p;
         if (PROC p = match("glUniformMatrix4fvARB",               g_state.ext.glUniformMatrix4fv,                  reinterpret_cast<PROC>(&Hook_glUniformMatrix4fv))) return p;
         return nullptr;

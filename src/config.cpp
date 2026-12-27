@@ -26,15 +26,67 @@ namespace omwhdr
     {
         std::mutex g_logMutex;
         FILE* g_logFile = nullptr;
+        bool g_logOpenAttempted = false;
         bool g_verbose = false;
+
+        // allowRegistry=false uses only kernel32 GetEnvironmentVariableW (safe during DllMain).
+        // allowRegistry=true also queries User Shell Folders\Personal (handles OneDrive / relocated Documents).
+        std::filesystem::path GetOpenMwUserDir(bool allowRegistry)
+        {
+            std::filesystem::path docsDir;
+            if (allowRegistry)
+            {
+                HKEY hKey = nullptr;
+                if (RegOpenKeyExW(
+                        HKEY_CURRENT_USER,
+                        L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders",
+                        0, KEY_READ, &hKey) == ERROR_SUCCESS)
+                {
+                    wchar_t raw[MAX_PATH * 2]{};
+                    DWORD rawBytes = static_cast<DWORD>(sizeof(raw) - sizeof(wchar_t));
+                    DWORD type = 0;
+                    if (RegQueryValueExW(hKey, L"Personal", nullptr, &type, reinterpret_cast<LPBYTE>(raw), &rawBytes) == ERROR_SUCCESS &&
+                        (type == REG_SZ || type == REG_EXPAND_SZ))
+                    {
+                        wchar_t expanded[MAX_PATH * 2]{};
+                        const DWORD en = ExpandEnvironmentStringsW(raw, expanded, static_cast<DWORD>(std::size(expanded)));
+                        if (en > 0 && en <= std::size(expanded))
+                            docsDir = expanded;
+                    }
+                    RegCloseKey(hKey);
+                }
+            }
+            if (docsDir.empty())
+            {
+                wchar_t prof[MAX_PATH * 2]{};
+                const DWORD n = GetEnvironmentVariableW(L"USERPROFILE", prof, static_cast<DWORD>(std::size(prof)));
+                if (n > 0 && n < std::size(prof))
+                    docsDir = std::filesystem::path(prof) / L"Documents";
+            }
+            if (docsDir.empty())
+                return {};
+            return docsDir / L"My Games" / L"OpenMW";
+        }
 
         void WriteLogLine(const char* level, const char* fmt, va_list args)
         {
             std::lock_guard<std::mutex> lock(g_logMutex);
-            if (!g_logFile)
+            if (!g_logFile && !g_logOpenAttempted)
             {
+                g_logOpenAttempted = true;
                 auto path = GetPluginDirectory() / L"openmw_dlss_fsr.log";
                 g_logFile = _wfsopen(path.c_str(), L"a", _SH_DENYNO);
+                if (!g_logFile)
+                {
+                    auto userDir = GetOpenMwUserDir(false);
+                    if (!userDir.empty())
+                    {
+                        std::error_code ec;
+                        std::filesystem::create_directories(userDir, ec);
+                        auto fb = userDir / L"openmw_dlss_fsr.log";
+                        g_logFile = _wfsopen(fb.c_str(), L"a", _SH_DENYNO);
+                    }
+                }
             }
             if (!g_logFile)
                 return;
@@ -60,35 +112,11 @@ namespace omwhdr
 
     int ReadSavedFgBackendFromShadersYaml()
     {
-        std::filesystem::path docsDir;
-        HKEY hKey = nullptr;
-        if (RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders",
-                0, KEY_READ, &hKey) == ERROR_SUCCESS)
-        {
-            wchar_t raw[MAX_PATH * 2]{};
-            DWORD rawBytes = sizeof(raw);
-            DWORD type = 0;
-            if (RegQueryValueExW(hKey, L"Personal", nullptr, &type, reinterpret_cast<LPBYTE>(raw), &rawBytes) == ERROR_SUCCESS &&
-                (type == REG_SZ || type == REG_EXPAND_SZ))
-            {
-                wchar_t expanded[MAX_PATH * 2]{};
-                if (ExpandEnvironmentStringsW(raw, expanded, static_cast<DWORD>(std::size(expanded))) > 0)
-                    docsDir = expanded;
-            }
-            RegCloseKey(hKey);
-        }
-        if (docsDir.empty())
-        {
-            wchar_t prof[MAX_PATH * 2]{};
-            if (GetEnvironmentVariableW(L"USERPROFILE", prof, static_cast<DWORD>(std::size(prof))) > 0)
-                docsDir = std::filesystem::path(prof) / L"Documents";
-        }
-        if (docsDir.empty())
+        const auto userDir = GetOpenMwUserDir(true);
+        if (userDir.empty())
             return 0;
 
-        const auto yamlPath = docsDir / L"My Games" / L"OpenMW" / L"shaders.yaml";
+        const auto yamlPath = userDir / L"shaders.yaml";
         FILE* f = _wfsopen(yamlPath.c_str(), L"r", _SH_DENYNO);
         if (!f)
             return 0;

@@ -21,8 +21,10 @@ namespace omwhdr
     // was compiled as a real uniform instead (OpenMW's debug shader mode).
     struct TrueHdrStatics
     {
-        std::optional<bool> emissiveBoost;   // uHdrEmissiveBoost
-        std::optional<float> paperWhiteNits; // uPaperWhiteNits
+        std::optional<bool> emissiveBoost;    // uHdrEmissiveBoost
+        std::optional<float> paperWhiteNits;  // uPaperWhiteNits
+        std::optional<float> uiPaperWhiteNits; // uUiPaperWhiteNits
+        std::optional<bool> gamma22Decode;    // uGamma22Decode
     };
 
     namespace detail
@@ -75,6 +77,21 @@ namespace omwhdr
             if (res.ec == std::errc() && nits >= 1.0f && nits <= 10000.0f)
                 out.paperWhiteNits = nits;
         }
+
+        const std::string_view uiPaper = detail::StaticInitializer(src, "float", "uUiPaperWhiteNits");
+        if (!uiPaper.empty())
+        {
+            float nits = 0.0f;
+            const auto res = std::from_chars(uiPaper.data(), uiPaper.data() + uiPaper.size(), nits);
+            if (res.ec == std::errc() && nits >= 10.0f && nits <= 2000.0f)
+                out.uiPaperWhiteNits = nits;
+        }
+
+        const std::string_view g22 = detail::StaticInitializer(src, "bool", "uGamma22Decode");
+        if (g22 == "true")
+            out.gamma22Decode = true;
+        else if (g22 == "false")
+            out.gamma22Decode = false;
         return out;
     }
 

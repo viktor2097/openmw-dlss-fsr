@@ -252,6 +252,7 @@ namespace
         void (*glBlendFuncSeparate)(GLenum, GLenum, GLenum, GLenum) = nullptr;
         GLint (*glGetUniformLocation)(GLuint, const GLchar*) = nullptr;
         void (*glGetUniformiv)(GLuint, GLint, GLint*) = nullptr;
+        void (*glGetUniformfv)(GLuint, GLint, GLfloat*) = nullptr;
         void (*glUniform1i)(GLint, GLint) = nullptr;
         void (*glUniform1f)(GLint, GLfloat) = nullptr;
         void (*glUniform2f)(GLint, GLfloat, GLfloat) = nullptr;
@@ -331,10 +332,13 @@ namespace
         bool virtualFboActive = false;
         bool sawTrueHdrThisFrame = false;
         bool sawTrueHdrLastFrame = false;
+        bool trueHdrOutputsLinearThisFrame = false;
         bool uiOverlayActive = false;
         bool hasUiDrawsThisFrame = false;
         bool emissiveBoostEnabled = false;
         float scenePaperWhiteNits = 203.0f;
+        float uiPaperWhiteNits = 200.0f;
+        bool uiGamma22Decode = true;
 
         // Upscaler + FG pass tracking (matching Windows reshade_addon.cpp)
         uint64_t frameCounter = 0;
@@ -364,7 +368,7 @@ namespace
         bool boundFboIsMainSceneColor = false;
         bool boundFboIsFirstPerson = false;
         bool boundFboIsPingPong = false;
-        int  mainSceneSamples = 1;
+        int  boundFboSamples = 1;
         bool inDisplayList = false;
         bool warnedTrueHdrOrder = false;
         uint64_t displayListSkipCount = 0;
@@ -413,6 +417,8 @@ namespace
         std::unordered_map<GLuint, omwhdr::TrueHdrStatics> trueHdrProgramStatics;
         std::unordered_map<GLuint, GLint> trueHdrEmissiveToggleLoc;
         std::unordered_map<GLuint, GLint> trueHdrSdrOutputLoc;
+        std::unordered_map<GLuint, GLint> trueHdrUiNitsLoc;
+        std::unordered_map<GLuint, GLint> trueHdrGamma22Loc;
         std::unordered_map<GLuint, GLint> emissiveUniformLoc;
         std::unordered_map<GLuint, GLint> starUniformLoc;
 
@@ -724,6 +730,7 @@ namespace
         load(S().real.glBlendFuncSeparate, "glBlendFuncSeparate", "glBlendFuncSeparateEXT");
         load(S().real.glGetUniformLocation, "glGetUniformLocation");
         load(S().real.glGetUniformiv, "glGetUniformiv");
+        load(S().real.glGetUniformfv, "glGetUniformfv");
         load(S().real.glUniform1i, "glUniform1i");
         load(S().real.glUniform1f, "glUniform1f");
         load(S().real.glUniform2f, "glUniform2f");
@@ -1423,6 +1430,7 @@ namespace
             S().boundFboIsFirstPerson = false;
             S().boundFboIsPingPong = false;
             S().boundDrawFbo = 0;
+            S().boundFboSamples = 1;
             return false;
         }
         GLint drawFbo = 0;
@@ -1433,8 +1441,7 @@ namespace
         S().boundFboIsMainSceneColor = cls.isMainSceneColor;
         S().boundFboIsFirstPerson = cls.isFirstPerson;
         S().boundFboIsPingPong  = cls.isPingPong;
-        if (cls.isMainSceneColor)
-            S().mainSceneSamples = (cls.samples > 1) ? cls.samples : 1;
+        S().boundFboSamples     = (cls.samples > 1) ? cls.samples : 1;
         return S().boundFboIsMainScene;
     }
 
@@ -1448,9 +1455,9 @@ namespace
         {
             const int cw = S().upscalerActiveThisFrame ? S().renderW : S().width;
             const int ch = S().upscalerActiveThisFrame ? S().renderH : S().height;
-            S().objMv.AttachToBoundMainSceneFbo(
+            S().objMv.ReenterIfAttachedFbo(
                 S().objMvGl, S().boundDrawFbo, S().width, S().height,
-                S().mainSceneSamples, cw, ch, S().boundFboIsFirstPerson);
+                S().boundFboSamples, cw, ch, S().boundFboIsFirstPerson);
         }
         else
         {
@@ -1747,6 +1754,7 @@ namespace
             S().lastCam.isInterior);
         S().sawTrueHdrLastFrame = S().sawTrueHdrThisFrame;
         S().sawTrueHdrThisFrame = false;
+        S().trueHdrOutputsLinearThisFrame = false;
         S().uiOverlayActive = false;
         S().hasUiDrawsThisFrame = false;
         S().sawUpscalerShaderLastFrame = S().sawUpscalerShaderThisFrame;
@@ -1758,6 +1766,7 @@ namespace
         S().boundFboIsFirstPerson = false;
         S().boundFboIsPingPong = false;
         S().boundDrawFbo = 0;
+        S().boundFboSamples = 1;
         S().primaryDepthObj = 0;
         S().primaryColorRbo = 0;
         S().firstPersonFbo = 0;
@@ -2076,10 +2085,37 @@ namespace
             }
             if (statics.paperWhiteNits)
                 S().scenePaperWhiteNits = *statics.paperWhiteNits;
+            if (auto it = S().trueHdrUiNitsLoc.find(p); it != S().trueHdrUiNitsLoc.end() && S().real.glGetUniformfv)
+            {
+                GLfloat nits = 200.0f;
+                S().real.glGetUniformfv(p, it->second, &nits);
+                if (nits >= 10.0f && nits <= 2000.0f)
+                    S().uiPaperWhiteNits = nits;
+            }
+            else if (statics.uiPaperWhiteNits)
+            {
+                S().uiPaperWhiteNits = *statics.uiPaperWhiteNits;
+            }
+            if (auto it = S().trueHdrGamma22Loc.find(p); it != S().trueHdrGamma22Loc.end() && S().real.glGetUniformiv)
+            {
+                GLint g22 = 1;
+                S().real.glGetUniformiv(p, it->second, &g22);
+                S().uiGamma22Decode = (g22 != 0);
+            }
+            else if (statics.gamma22Decode)
+            {
+                S().uiGamma22Decode = *statics.gamma22Decode;
+            }
+
+            bool sdrOutputActive = false;
             if (auto sdrIt = S().trueHdrSdrOutputLoc.find(p); sdrIt != S().trueHdrSdrOutputLoc.end() && S().real.glUniform1f)
-                S().real.glUniform1f(sdrIt->second, S().engine.IsHdrSwapchain() ? 0.0f : 1.0f);
+            {
+                sdrOutputActive = !S().engine.IsHdrSwapchain();
+                S().real.glUniform1f(sdrIt->second, sdrOutputActive ? 1.0f : 0.0f);
+            }
 
             S().sawTrueHdrThisFrame = true;
+            S().trueHdrOutputsLinearThisFrame = !sdrOutputActive;
             if (S().logicalDrawFbo == 0 && isNonIndexed && instanceCount <= 1 && S().real.glDrawArrays)
             {
                 InternalGuard guard;
@@ -2141,13 +2177,25 @@ namespace
     omwmv::DrawPrepResult PrepareObjMvDraw(
         bool isDisplayList, GLuint listId, bool isNonIndexed, GLenum mode, GLsizei count, const void* indices)
     {
-        if (!(S().boundFboIsMainSceneColor || S().boundFboIsFirstPerson) || !S().objMv.IsAttachedOnBoundFbo() ||
-            !S().isTargetProcess || S().inInternal || S().inDisplayList)
+        if (!S().isTargetProcess || S().inInternal || S().inDisplayList || !S().objMvActiveThisFrame ||
+            !(S().boundFboIsMainSceneColor || S().boundFboIsFirstPerson) || S().boundDrawFbo == 0)
             return {};
         auto it = S().scenePrograms.find(S().currentProgram);
         const bool writesObjMv = (it != S().scenePrograms.end()) && it->second.writesObjMvFrag && (it->second.prevMvpLoc >= 0);
-        float dummyMode = 0.0f;
         InternalGuard guard;
+        if (!S().objMv.IsAttachedOnBoundFbo())
+        {
+            if (!writesObjMv)
+                return {};
+            const int cw = S().upscalerActiveThisFrame ? S().renderW : S().width;
+            const int ch = S().upscalerActiveThisFrame ? S().renderH : S().height;
+            S().objMv.AttachToBoundMainSceneFbo(
+                S().objMvGl, S().boundDrawFbo, S().width, S().height,
+                S().boundFboSamples, cw, ch, S().boundFboIsFirstPerson);
+            if (!S().objMv.IsAttachedOnBoundFbo())
+                return {};
+        }
+        float dummyMode = 0.0f;
         return S().objMv.PrepareMainSceneDraw(
             S().objMvGl,
             isDisplayList,
@@ -2496,6 +2544,9 @@ extern "C"
                 const float presDtMs = std::chrono::duration<float, std::milli>(presNow - S().lastPresFrameTime).count();
                 S().lastPresFrameTime = presNow;
 
+                const float activeUiNits = S().sawTrueHdrThisFrame ? S().uiPaperWhiteNits : 200.0f;
+                const bool activeUiGamma22 = S().sawTrueHdrThisFrame ? S().uiGamma22Decode : true;
+
                 const bool ok = S().engine.PresentFrame(
                     S().real.interop,
                     S().hdrSceneTex,
@@ -2503,13 +2554,14 @@ extern "C"
                     fgDepth,
                     fgMvec,
                     S().hasUiDrawsThisFrame,
-                    S().sawTrueHdrThisFrame,
-                    200.0f,
+                    S().trueHdrOutputsLinearThisFrame,
+                    activeUiNits,
                     200.0f,
                     S().scenePaperWhiteNits,
                     presDtMs,
                     cam,
-                    cam.fg);
+                    cam.fg,
+                    activeUiGamma22);
 
                 if (!ok && curW >= 64 && curH >= 64)
                 {
@@ -2980,8 +3032,19 @@ extern "C"
                 if (tLoc >= 0) S().trueHdrEmissiveToggleLoc[program] = tLoc;
                 const GLint sdrLoc = S().real.glGetUniformLocation(program, "omwHdrSdrOutput");
                 if (sdrLoc >= 0) S().trueHdrSdrOutputLoc[program] = sdrLoc;
-                if (auto stIt = S().trueHdrProgramStatics.find(program); stIt != S().trueHdrProgramStatics.end() && stIt->second.emissiveBoost)
-                    S().emissiveBoostEnabled = *stIt->second.emissiveBoost;
+                const GLint uiNitsLoc = S().real.glGetUniformLocation(program, "uUiPaperWhiteNits");
+                if (uiNitsLoc >= 0) S().trueHdrUiNitsLoc[program] = uiNitsLoc;
+                const GLint g22Loc = S().real.glGetUniformLocation(program, "uGamma22Decode");
+                if (g22Loc >= 0) S().trueHdrGamma22Loc[program] = g22Loc;
+                if (auto stIt = S().trueHdrProgramStatics.find(program); stIt != S().trueHdrProgramStatics.end())
+                {
+                    if (stIt->second.emissiveBoost)
+                        S().emissiveBoostEnabled = *stIt->second.emissiveBoost;
+                    if (stIt->second.uiPaperWhiteNits)
+                        S().uiPaperWhiteNits = *stIt->second.uiPaperWhiteNits;
+                    if (stIt->second.gamma22Decode)
+                        S().uiGamma22Decode = *stIt->second.gamma22Decode;
+                }
                 omwhdr::LogInfo("[HDR] Identified stock true_hdr.omwfx output pass");
             }
             if (S().upMetaPrograms.count(program))
@@ -3099,6 +3162,8 @@ extern "C"
             S().trueHdrProgramStatics.erase(program);
             S().trueHdrEmissiveToggleLoc.erase(program);
             S().trueHdrSdrOutputLoc.erase(program);
+            S().trueHdrUiNitsLoc.erase(program);
+            S().trueHdrGamma22Loc.erase(program);
             S().emissiveUniformLoc.erase(program);
             S().starUniformLoc.erase(program);
             S().scenePrograms.erase(program);
@@ -3218,6 +3283,7 @@ extern "C"
                     S().boundFboIsFirstPerson = false;
                     S().boundFboIsPingPong = false;
                     S().boundDrawFbo = 0;
+                    S().boundFboSamples = 1;
                     S().objMv.OnLeaveMainSceneFbo(S().objMvGl);
                     RestoreAppViewportIfScaled();
                     UploadSceneUniforms(S().currentProgram, false);
@@ -3376,6 +3442,153 @@ extern "C"
         EnsureBootstrap();
         auto realFn = ResolveGlCore(S().real.interop.glReadPixels, "glReadPixels");
         if (!realFn) return;
+
+        if (S().isTargetProcess && !S().inInternal && S().virtualFboActive &&
+            S().logicalReadFbo == 0 && width > 0 && height > 0)
+        {
+            auto& g = S().real.interop;
+            InternalGuard guard;
+
+            // In directToPresent mode the upscaler wrote straight to Vulkan m_upDisplayOut,
+            // leaving hdrSceneFbo unwritten. Blit the upscaled scene back on demand for F12 / save thumbnails
+            // (including PBO readbacks).
+            if (S().engine.HasDirectUpscaleOutput())
+                S().engine.BlitDirectOutputToGlFbo(g, S().hdrSceneFbo);
+
+            GLint packPbo = 0;
+            if (g.glGetIntegerv)
+                g.glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &packPbo);
+
+            if (packPbo == 0 && pixels != nullptr)
+            {
+                const bool supportedFmt =
+                    (type == GL_UNSIGNED_BYTE) &&
+                    (format == GL_RGB || format == GL_RGBA || format == GL_BGR || format == GL_BGRA);
+                const bool needTonemap = S().trueHdrOutputsLinearThisFrame;
+                const bool needUiComposite = S().hasUiDrawsThisFrame && S().uiOverlayFbo != 0;
+
+                if (supportedFmt && (needTonemap || needUiComposite) &&
+                    g.glGetIntegerv && g.glPixelStorei && g.glBindFramebuffer)
+                {
+                    GLint prevReadFbo = 0;
+                    GLint packAlign = 4, packRowLen = 0, packSkipPx = 0, packSkipRows = 0;
+                    g.glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevReadFbo);
+                    g.glGetIntegerv(GL_PACK_ALIGNMENT, &packAlign);
+                    g.glGetIntegerv(GL_PACK_ROW_LENGTH, &packRowLen);
+                    g.glGetIntegerv(GL_PACK_SKIP_PIXELS, &packSkipPx);
+                    g.glGetIntegerv(GL_PACK_SKIP_ROWS, &packSkipRows);
+
+                    g.glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                    g.glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+                    g.glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+                    g.glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+
+                    const size_t pxCount = static_cast<size_t>(width) * static_cast<size_t>(height);
+                    std::vector<float> sceneF;
+                    std::vector<uint8_t> sceneU8;
+                    std::vector<uint8_t> uiU8;
+
+                    g.glBindFramebuffer(GL_READ_FRAMEBUFFER, S().hdrSceneFbo);
+                    if (needTonemap)
+                    {
+                        sceneF.resize(pxCount * 4u);
+                        realFn(x, y, width, height, GL_RGBA, GL_FLOAT, sceneF.data());
+                    }
+                    else
+                    {
+                        sceneU8.resize(pxCount * 4u);
+                        realFn(x, y, width, height, GL_RGBA, GL_UNSIGNED_BYTE, sceneU8.data());
+                    }
+
+                    if (needUiComposite)
+                    {
+                        uiU8.resize(pxCount * 4u);
+                        g.glBindFramebuffer(GL_READ_FRAMEBUFFER, S().uiOverlayFbo);
+                        realFn(x, y, width, height, GL_RGBA, GL_UNSIGNED_BYTE, uiU8.data());
+                    }
+
+                    g.glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevReadFbo));
+                    g.glPixelStorei(GL_PACK_ALIGNMENT, packAlign);
+                    g.glPixelStorei(GL_PACK_ROW_LENGTH, packRowLen);
+                    g.glPixelStorei(GL_PACK_SKIP_PIXELS, packSkipPx);
+                    g.glPixelStorei(GL_PACK_SKIP_ROWS, packSkipRows);
+
+                    const int comps = (format == GL_RGB || format == GL_BGR) ? 3 : 4;
+                    const bool swapRb = (format == GL_BGR || format == GL_BGRA);
+                    const int align = std::max<int>(packAlign, 1);
+                    const size_t rowPixels = (packRowLen > 0) ? static_cast<size_t>(packRowLen) : static_cast<size_t>(width);
+                    const size_t rawRowBytes = rowPixels * static_cast<size_t>(comps);
+                    const size_t rowStride = ((rawRowBytes + static_cast<size_t>(align) - 1u) / static_cast<size_t>(align)) * static_cast<size_t>(align);
+                    auto* dstBase = static_cast<uint8_t*>(pixels) +
+                        static_cast<size_t>(std::max<GLint>(packSkipRows, 0)) * rowStride +
+                        static_cast<size_t>(std::max<GLint>(packSkipPx, 0)) * static_cast<size_t>(comps);
+
+                    const float invPaper = 80.0f / std::max(S().scenePaperWhiteNits, 10.0f);
+                    const bool g22 = S().uiGamma22Decode;
+                    auto encodeSdr = [g22](float v) noexcept -> float {
+                        v = std::clamp(v, 0.0f, 1.0f);
+                        if (g22)
+                            return std::pow(v, 1.0f / 2.2f);
+                        return (v <= 0.0031308f) ? (v * 12.92f) : (1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f);
+                    };
+
+                    for (GLsizei row = 0; row < height; ++row)
+                    {
+                        uint8_t* dstRow = dstBase + static_cast<size_t>(row) * rowStride;
+                        for (GLsizei col = 0; col < width; ++col)
+                        {
+                            const size_t idx = (static_cast<size_t>(row) * static_cast<size_t>(width) + static_cast<size_t>(col)) * 4u;
+                            float r = 0.0f, gr = 0.0f, b = 0.0f;
+                            if (needTonemap)
+                            {
+                                auto san = [](float v) noexcept -> float {
+                                    return std::isfinite(v) ? std::clamp(v, 0.0f, 125.0f) : 0.0f;
+                                };
+                                r = san(sceneF[idx + 0]) * invPaper;
+                                gr = san(sceneF[idx + 1]) * invPaper;
+                                b = san(sceneF[idx + 2]) * invPaper;
+                                const float peak = std::max(r, std::max(gr, b));
+                                constexpr float kShoulder = 0.85f;
+                                if (peak > kShoulder)
+                                {
+                                    const float excess = peak - kShoulder;
+                                    const float scale = (kShoulder + (1.0f - kShoulder) * (excess / (excess + (1.0f - kShoulder)))) / peak;
+                                    r *= scale; gr *= scale; b *= scale;
+                                }
+                                r = encodeSdr(r);
+                                gr = encodeSdr(gr);
+                                b = encodeSdr(b);
+                            }
+                            else
+                            {
+                                r = static_cast<float>(sceneU8[idx + 0]) * (1.0f / 255.0f);
+                                gr = static_cast<float>(sceneU8[idx + 1]) * (1.0f / 255.0f);
+                                b = static_cast<float>(sceneU8[idx + 2]) * (1.0f / 255.0f);
+                            }
+
+                            if (needUiComposite)
+                            {
+                                const float ua = static_cast<float>(uiU8[idx + 3]) * (1.0f / 255.0f);
+                                const float invA = 1.0f - ua;
+                                r = std::clamp(static_cast<float>(uiU8[idx + 0]) * (1.0f / 255.0f) + r * invA, 0.0f, 1.0f);
+                                gr = std::clamp(static_cast<float>(uiU8[idx + 1]) * (1.0f / 255.0f) + gr * invA, 0.0f, 1.0f);
+                                b = std::clamp(static_cast<float>(uiU8[idx + 2]) * (1.0f / 255.0f) + b * invA, 0.0f, 1.0f);
+                            }
+
+                            const uint8_t outR = static_cast<uint8_t>(std::lround(r * 255.0f));
+                            const uint8_t outG = static_cast<uint8_t>(std::lround(gr * 255.0f));
+                            const uint8_t outB = static_cast<uint8_t>(std::lround(b * 255.0f));
+                            uint8_t* dst = dstRow + static_cast<size_t>(col) * static_cast<size_t>(comps);
+                            dst[0] = swapRb ? outB : outR;
+                            dst[1] = outG;
+                            dst[2] = swapRb ? outR : outB;
+                            if (comps == 4) dst[3] = 255u;
+                        }
+                    }
+                    return;
+                }
+            }
+        }
         realFn(x, y, width, height, format, type, pixels);
     }
 
@@ -3770,6 +3983,27 @@ extern "C"
             S().real.interop.glDrawBuffers(n, bufs);
     }
 
+    void glBlitFramebuffer(
+        GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1,
+        GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1,
+        GLbitfield mask, GLenum filter)
+    {
+        EnsureBootstrap();
+        EnsureGlExtensions();
+        if (!S().real.interop.glBlitFramebuffer) return;
+        if (S().isTargetProcess && !S().inInternal && !S().inDisplayList &&
+            (mask & GL_COLOR_BUFFER_BIT) != 0 && S().objMv.VelocityTex() != 0 &&
+            (S().objMv.IsAttachedOnBoundFbo() || S().boundFboIsMainSceneColor || S().boundFboIsFirstPerson))
+        {
+            InternalGuard guard;
+            const auto blitGuard = S().objMv.BeginColorBlitGuard(S().objMvGl);
+            S().real.interop.glBlitFramebuffer(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter);
+            S().objMv.EndColorBlitGuard(S().objMvGl, blitGuard);
+            return;
+        }
+        S().real.interop.glBlitFramebuffer(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter);
+    }
+
     void glUniformMatrix4fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value)
     {
         EnsureBootstrap();
@@ -3879,6 +4113,8 @@ namespace
             { "glBufferSubDataARB",                reinterpret_cast<void*>(&glBufferSubData) },
             { "glDrawBuffers",                     reinterpret_cast<void*>(&glDrawBuffers) },
             { "glDrawBuffersARB",                  reinterpret_cast<void*>(&glDrawBuffers) },
+            { "glBlitFramebuffer",                 reinterpret_cast<void*>(&glBlitFramebuffer) },
+            { "glBlitFramebufferEXT",              reinterpret_cast<void*>(&glBlitFramebuffer) },
             { "glUniformMatrix4fv",                reinterpret_cast<void*>(&glUniformMatrix4fv) },
             { "glUniformMatrix4fvARB",             reinterpret_cast<void*>(&glUniformMatrix4fv) },
         };

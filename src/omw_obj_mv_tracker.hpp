@@ -575,7 +575,7 @@ namespace omwmv
                 return false;
             const int effSamples = (samples > 1) ? samples : 1;
             if (velTex_ != 0 && velW_ == width && velH_ == height &&
-                (effSamples <= 1 || (velMsaaRbo_ != 0 && velSamples_ == effSamples)))
+                velSamples_ == effSamples && (effSamples <= 1 || velMsaaRbo_ != 0))
             {
                 return true;
             }
@@ -614,19 +614,104 @@ namespace omwmv
             return velTex_ != 0;
         }
 
+        bool IsAttachedMainFbo(GLuint fbo, int effSamples) const noexcept
+        {
+            if (fbo == 0) return false;
+            for (int i = 0; i < kMaxAttachedMainFbos; ++i)
+            {
+                if (attachedMainFbos_[i] == fbo && attachedMainSamples_[i] == effSamples)
+                    return true;
+            }
+            return false;
+        }
+
+        void RecordAttachedMainFbo(GLuint fbo, int effSamples) noexcept
+        {
+            if (fbo == 0) return;
+            for (int i = 0; i < kMaxAttachedMainFbos; ++i)
+            {
+                if (attachedMainFbos_[i] == fbo)
+                {
+                    attachedMainSamples_[i] = effSamples;
+                    return;
+                }
+            }
+            for (int i = 0; i < kMaxAttachedMainFbos; ++i)
+            {
+                if (attachedMainFbos_[i] == 0)
+                {
+                    attachedMainFbos_[i] = fbo;
+                    attachedMainSamples_[i] = effSamples;
+                    return;
+                }
+            }
+            attachedMainFbos_[attachedMainFboCursor_] = fbo;
+            attachedMainSamples_[attachedMainFboCursor_] = effSamples;
+            attachedMainFboCursor_ = (attachedMainFboCursor_ + 1) % kMaxAttachedMainFbos;
+        }
+
+        // Fast re-entry on glBindFramebuffer for FBOs that ALREADY received a real scene draw call.
+        // Never attaches COLOR_ATTACHMENT2 to unknown FBOs (e.g. OpenMW 0.52.0's opaqueFbo blit target
+        // or MSAA resolve FBOs), preventing glBlitFramebuffer(GL_COLOR_BUFFER_BIT) from overwriting velTex_.
+        bool ReenterIfAttachedFbo(const GlApi& gl, GLuint fbo, int width, int height, int samples, int clearW = 0, int clearH = 0, bool isFirstPerson = false) noexcept
+        {
+            const int wantSamples = (samples > 1) ? samples : 1;
+            const bool targetsMatch = (velTex_ != 0 && velW_ == width && velH_ == height &&
+                                       velSamples_ == wantSamples && (wantSamples <= 1 || velMsaaRbo_ != 0));
+            const bool matched = (fbo != 0 && targetsMatch) &&
+                (isFirstPerson
+                    ? (attachedFpFbo_ == fbo && attachedFpSamples_ == wantSamples)
+                    : IsAttachedMainFbo(fbo, wantSamples));
+            if (!matched)
+            {
+                OnLeaveMainSceneFbo(gl);
+                return false;
+            }
+
+            clearW_ = (clearW > 0 && clearW < velW_) ? clearW : velW_;
+            clearH_ = (clearH > 0 && clearH < velH_) ? clearH : velH_;
+            boundFboIsFirstPerson_ = isFirstPerson;
+            boundAttachedFbo_ = fbo;
+            c2AttachedOnBoundFbo_ = true;
+            drawBuffersHasC2_ = true;
+
+            if (blend2Enabled_)
+            {
+                gl.glDisablei(kGlBlend, 2);
+                blend2Enabled_ = false;
+            }
+            if (!color2MaskKnown_ || !color2Mask_)
+            {
+                gl.glColorMaski(2, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                color2Mask_ = true;
+                color2MaskKnown_ = true;
+            }
+            return true;
+        }
+
         void AttachToBoundMainSceneFbo(const GlApi& gl, GLuint fbo, int width, int height, int samples, int clearW = 0, int clearH = 0, bool isFirstPerson = false)
         {
             c2AttachedOnBoundFbo_ = false;
             drawBuffersHasC2_ = false;
+            boundAttachedFbo_ = 0;
             boundFboIsFirstPerson_ = isFirstPerson;
-            if (fbo == 0 || !EnsureVelocityTargets(gl, width, height, samples))
+            if (fbo == 0 || fbo == failedAttachFbo_)
+                return;
+            // Never destroy an active frame's velocity targets mid-frame if a secondary FBO has a mismatched sample count.
+            const int wantSamples = (samples > 1) ? samples : 1;
+            if (velTex_ != 0 && wroteAnyObjMvThisFrame_ && velSamples_ != wantSamples)
+                return;
+            if (!EnsureVelocityTargets(gl, width, height, samples))
                 return;
 
             const bool useMsaa = (samples > 1 && velMsaaRbo_ != 0 && gl.glFramebufferRenderbuffer != nullptr);
             const int effSamples = useMsaa ? samples : 1;
-            GLuint& cachedFbo = isFirstPerson ? attachedFpFbo_ : attachedFbo_;
-            int& cachedSamples = isFirstPerson ? attachedFpSamples_ : attachedSamples_;
-            if (cachedFbo != fbo || cachedSamples != effSamples)
+            const bool alreadyAttached = isFirstPerson
+                ? (attachedFpFbo_ == fbo && attachedFpSamples_ == effSamples)
+                : IsAttachedMainFbo(fbo, effSamples);
+
+            bool hasC2DrawBuffer = alreadyAttached;
+            if (!alreadyAttached)
             {
                 if (useMsaa)
                     gl.glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, kGlColorAttachment2, GL_RENDERBUFFER, velMsaaRbo_);
@@ -639,22 +724,33 @@ namespace omwmv
                         gl.glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, kGlColorAttachment2, GL_RENDERBUFFER, 0);
                     else
                         gl.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, kGlColorAttachment2, GL_TEXTURE_2D, 0, 0);
-                    cachedFbo = 0;
-                    cachedSamples = 0;
+                    OnFboModified(fbo);
+                    failedAttachFbo_ = fbo;
                     return;
                 }
-                cachedFbo = fbo;
-                cachedSamples = effSamples;
+                if (isFirstPerson)
+                {
+                    attachedFpFbo_ = fbo;
+                    attachedFpSamples_ = effSamples;
+                }
+                else
+                {
+                    RecordAttachedMainFbo(fbo, effSamples);
+                }
 
-                // Ensure COLOR_ATTACHMENT2 is active in the FBO's draw-buffer list even if
-                // the app does not re-issue glDrawBuffers every frame (e.g. first-person FBO).
-                if (isFirstPerson && gl.glDrawBuffers)
+                // Ensure COLOR_ATTACHMENT2 is enabled in this FBO's draw-buffer list (since we attach
+                // lazily on the first scene draw, the app's glDrawBuffers call has already run).
+                if (gl.glDrawBuffers)
                 {
                     GLint b0 = GL_NONE, b1 = GL_NONE, b2 = GL_NONE;
                     gl.glGetIntegerv(kGlDrawBuffer0, &b0);
                     gl.glGetIntegerv(kGlDrawBuffer1, &b1);
                     gl.glGetIntegerv(kGlDrawBuffer2, &b2);
-                    if (b0 == static_cast<GLint>(kGlColorAttachment0) && b2 != static_cast<GLint>(kGlColorAttachment2))
+                    if (b2 == static_cast<GLint>(kGlColorAttachment2))
+                    {
+                        hasC2DrawBuffer = true;
+                    }
+                    else if (b0 == static_cast<GLint>(kGlColorAttachment0))
                     {
                         const GLenum upgraded[3]{
                             static_cast<GLenum>(b0),
@@ -662,17 +758,15 @@ namespace omwmv
                             kGlColorAttachment2
                         };
                         gl.glDrawBuffers(3, upgraded);
+                        hasC2DrawBuffer = true;
                     }
-                    drawBuffersHasC2_ = true;
                 }
             }
-            else if (isFirstPerson)
-            {
-                drawBuffersHasC2_ = true;
-            }
+            drawBuffersHasC2_ = hasC2DrawBuffer;
 
             clearW_ = (clearW > 0 && clearW < velW_) ? clearW : velW_;
             clearH_ = (clearH > 0 && clearH < velH_) ? clearH : velH_;
+            boundAttachedFbo_ = fbo;
             c2AttachedOnBoundFbo_ = true;
 
             if (blend2Enabled_)
@@ -688,6 +782,43 @@ namespace omwmv
             }
         }
 
+        struct ColorBlitGuardState
+        {
+            bool active = false;
+            GLenum saved[3]{ GL_NONE, GL_NONE, GL_NONE };
+        };
+
+        // Defense-in-depth for glBlitFramebuffer(GL_COLOR_BUFFER_BIT): per the OpenGL spec,
+        // color blits copy GL_READ_BUFFER to ALL enabled glDrawBuffers (ignoring glColorMaski).
+        // Temporarily remove GL_COLOR_ATTACHMENT2 from glDrawBuffers during any color blit.
+        ColorBlitGuardState BeginColorBlitGuard(const GlApi& gl) noexcept
+        {
+            ColorBlitGuardState st{};
+            if (velTex_ == 0 || !gl.glDrawBuffers || !gl.glGetIntegerv)
+                return st;
+            GLint b0 = GL_NONE, b1 = GL_NONE, b2 = GL_NONE;
+            gl.glGetIntegerv(kGlDrawBuffer0, &b0);
+            gl.glGetIntegerv(kGlDrawBuffer1, &b1);
+            gl.glGetIntegerv(kGlDrawBuffer2, &b2);
+            if (b2 != static_cast<GLint>(kGlColorAttachment2))
+                return st;
+            st.active = true;
+            st.saved[0] = static_cast<GLenum>(b0);
+            st.saved[1] = static_cast<GLenum>(b1);
+            st.saved[2] = static_cast<GLenum>(b2);
+            if (st.saved[1] == GL_NONE)
+                gl.glDrawBuffers(1, st.saved);
+            else
+                gl.glDrawBuffers(2, st.saved);
+            return st;
+        }
+
+        void EndColorBlitGuard(const GlApi& gl, const ColorBlitGuardState& st) noexcept
+        {
+            if (st.active && gl.glDrawBuffers)
+                gl.glDrawBuffers(3, st.saved);
+        }
+
         void OnLeaveMainSceneFbo(const GlApi& gl) noexcept
         {
             if (!c2AttachedOnBoundFbo_) return;
@@ -699,6 +830,7 @@ namespace omwmv
             }
             c2AttachedOnBoundFbo_ = false;
             drawBuffersHasC2_ = false;
+            boundAttachedFbo_ = 0;
             boundFboIsFirstPerson_ = false;
         }
 
@@ -812,7 +944,7 @@ namespace omwmv
                 return res;
 
             // Lazy single sentinel clear if app did not issue glClear(GL_COLOR_BUFFER_BIT) after glDrawBuffers
-            if (!clearedThisFrame_ && !isFirstPerson) [[unlikely]]
+            if (!clearedThisFrame_) [[unlikely]]
             {
                 ClearColor2Sentinel(gl);
                 clearedThisFrame_ = true;
@@ -1212,44 +1344,64 @@ namespace omwmv
             wroteAnyObjMvThisFrame_ = false;
             c2AttachedOnBoundFbo_ = false;
             drawBuffersHasC2_ = false;
+            boundAttachedFbo_ = 0;
+            failedAttachFbo_ = 0;
             boundFboIsFirstPerson_ = false;
             ++frameIdx_;
         }
 
         void OnFboDeleted(GLuint fbo) noexcept
         {
-            if (fbo != 0 && fbo == attachedFbo_)
+            if (fbo == 0) return;
+            for (int i = 0; i < kMaxAttachedMainFbos; ++i)
             {
-                attachedFbo_ = 0;
-                attachedSamples_ = 0;
-                c2AttachedOnBoundFbo_ = false;
-                drawBuffersHasC2_ = false;
+                if (attachedMainFbos_[i] == fbo)
+                {
+                    attachedMainFbos_[i] = 0;
+                    attachedMainSamples_[i] = 0;
+                }
             }
-            if (fbo != 0 && fbo == attachedFpFbo_)
+            if (fbo == attachedFpFbo_)
             {
                 attachedFpFbo_ = 0;
                 attachedFpSamples_ = 0;
-                if (boundFboIsFirstPerson_)
-                {
-                    c2AttachedOnBoundFbo_ = false;
-                    drawBuffersHasC2_ = false;
-                    boundFboIsFirstPerson_ = false;
-                }
             }
+            if (fbo == boundAttachedFbo_)
+            {
+                boundAttachedFbo_ = 0;
+                c2AttachedOnBoundFbo_ = false;
+                drawBuffersHasC2_ = false;
+                boundFboIsFirstPerson_ = false;
+            }
+            if (fbo == failedAttachFbo_)
+                failedAttachFbo_ = 0;
         }
 
         void OnFboModified(GLuint fbo) noexcept
         {
-            if (fbo != 0 && fbo == attachedFbo_)
+            if (fbo == 0) return;
+            for (int i = 0; i < kMaxAttachedMainFbos; ++i)
             {
-                attachedFbo_ = 0;
-                attachedSamples_ = 0;
+                if (attachedMainFbos_[i] == fbo)
+                {
+                    attachedMainFbos_[i] = 0;
+                    attachedMainSamples_[i] = 0;
+                }
             }
-            if (fbo != 0 && fbo == attachedFpFbo_)
+            if (fbo == attachedFpFbo_)
             {
                 attachedFpFbo_ = 0;
                 attachedFpSamples_ = 0;
             }
+            if (fbo == boundAttachedFbo_)
+            {
+                boundAttachedFbo_ = 0;
+                c2AttachedOnBoundFbo_ = false;
+                drawBuffersHasC2_ = false;
+                boundFboIsFirstPerson_ = false;
+            }
+            if (fbo == failedAttachFbo_)
+                failedAttachFbo_ = 0;
         }
 
         void DestroyVelocityTargets(const GlApi& gl)
@@ -1259,13 +1411,21 @@ namespace omwmv
             if (velResolveSrcFbo_ && gl.glDeleteFramebuffers) { gl.glDeleteFramebuffers(1, &velResolveSrcFbo_); velResolveSrcFbo_ = 0; }
             if (velResolveDstFbo_ && gl.glDeleteFramebuffers) { gl.glDeleteFramebuffers(1, &velResolveDstFbo_); velResolveDstFbo_ = 0; }
             velW_ = velH_ = velSamples_ = 0;
-            attachedFbo_ = 0;
-            attachedSamples_ = 0;
+            for (int i = 0; i < kMaxAttachedMainFbos; ++i)
+            {
+                attachedMainFbos_[i] = 0;
+                attachedMainSamples_[i] = 0;
+            }
+            attachedMainFboCursor_ = 0;
             attachedFpFbo_ = 0;
             attachedFpSamples_ = 0;
+            boundAttachedFbo_ = 0;
+            failedAttachFbo_ = 0;
             c2AttachedOnBoundFbo_ = false;
             drawBuffersHasC2_ = false;
             boundFboIsFirstPerson_ = false;
+            clearedThisFrame_ = false;
+            wroteAnyObjMvThisFrame_ = false;
         }
 
         void DestroyAllGlResources(const GlApi& gl)
@@ -1297,10 +1457,19 @@ namespace omwmv
         {
             velTex_ = velMsaaRbo_ = velResolveSrcFbo_ = velResolveDstFbo_ = 0;
             velW_ = velH_ = velSamples_ = 0;
-            attachedFbo_ = 0;
-            attachedSamples_ = 0;
+            for (int i = 0; i < kMaxAttachedMainFbos; ++i)
+            {
+                attachedMainFbos_[i] = 0;
+                attachedMainSamples_[i] = 0;
+            }
+            attachedMainFboCursor_ = 0;
+            attachedFpFbo_ = 0;
+            attachedFpSamples_ = 0;
+            boundAttachedFbo_ = 0;
+            failedAttachFbo_ = 0;
             c2AttachedOnBoundFbo_ = false;
             drawBuffersHasC2_ = false;
+            boundFboIsFirstPerson_ = false;
             clearedThisFrame_ = false;
             wroteAnyObjMvThisFrame_ = false;
             dynBufsFlat_.clear();
@@ -1574,10 +1743,14 @@ namespace omwmv
         int clearW_ = 0;
         int clearH_ = 0;
         int velSamples_ = 0;
-        GLuint attachedFbo_ = 0;
-        int attachedSamples_ = 0;
+        static constexpr int kMaxAttachedMainFbos = 4;
+        GLuint attachedMainFbos_[kMaxAttachedMainFbos]{};
+        int attachedMainSamples_[kMaxAttachedMainFbos]{};
+        int attachedMainFboCursor_ = 0;
         GLuint attachedFpFbo_ = 0;
         int attachedFpSamples_ = 0;
+        GLuint boundAttachedFbo_ = 0;
+        GLuint failedAttachFbo_ = 0;
         bool c2AttachedOnBoundFbo_ = false;
         bool drawBuffersHasC2_ = false;
         bool boundFboIsFirstPerson_ = false;

@@ -207,6 +207,13 @@ namespace omwup
             return true;
         }
 
+        // OpenMW 0.52.0+ compatibility/sky.frag declares "uniform vec2 screenRes;" directly
+        // (required by its #include "fog.glsl") and renders sky/clouds/stars/sun/moons into both
+        // SkyRTT and the main 3D scene FBO; sky geometry must remain camera-velocity-only without
+        // negative MIP LOD bias or MRT-3 velocity writes.
+        if (src.find("PASS_ATMOSPHERE") != std::string_view::npos)
+            return false;
+
         // Every OpenMW 0.51.0 3D scene fragment shader declares "uniform vec2 screenRes;"
         // (or "uniform float2 screenRes;" in Enhanced PBR Lighting's water.frag).
         // Shadow, GUI, and post-processing shaders do NOT declare this.
@@ -282,6 +289,12 @@ namespace omwup
                 if (replaceAll(
                         "refractionCoordsOffset = reflectionCoordsOffset;",
                         "refractionCoordsOffset = reflectionCoordsOffset * ((omwUpscaleUvScale.x > 0.0) ? omwUpscaleUvScale : vec2(1.0));"))
+                {
+                    changedUv = true;
+                }
+                if (replaceAll(
+                        "sampleOpaqueDepthTex(screenCoords - refractionCoordsOffset)",
+                        "sampleOpaqueDepthTex(clamp(screenCoords - refractionCoordsOffset, vec2(0.0), ((omwUpscaleUvScale.x > 0.0) ? omwUpscaleUvScale : vec2(1.0)) - vec2(1.5) / screenRes))"))
                 {
                     changedUv = true;
                 }

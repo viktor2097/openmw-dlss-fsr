@@ -3123,6 +3123,51 @@ namespace omwlinux
         return true;
     }
 
+    bool VkUpscalerEngine::BlitDirectOutputToGlFbo(const GlInteropProcs& gl, GLuint dstDrawFbo)
+    {
+        if (!m_initialized || !m_upRanThisFrame || !m_upDirectToPresent || dstDrawFbo == 0 ||
+            m_width <= 0 || m_height <= 0 || !m_vk)
+            return false;
+
+        m_vk->vkWaitForFences(m_device, 1, &m_upFence, VK_TRUE, kWaitTimeoutNs);
+
+        if (m_interopMode == VkInteropMode::CpuStaging)
+        {
+            if (!m_upDisplayOut.stageBuf || !m_upDisplayOut.stageMapped)
+                return false;
+            m_vk->vkResetFences(m_device, 1, &m_upFence);
+            m_vk->vkResetCommandBuffer(m_upCmdBuf, 0);
+            VkCommandBufferBeginInfo bi{
+                VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr
+            };
+            m_vk->vkBeginCommandBuffer(m_upCmdBuf, &bi);
+            TransitionImage(m_upCmdBuf, m_upDisplayOut.image, m_upDisplayOut.layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                            VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            VkBufferImageCopy reg{};
+            reg.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+            reg.imageExtent = { static_cast<uint32_t>(m_width), static_cast<uint32_t>(m_height), 1 };
+            m_vk->vkCmdCopyImageToBuffer(m_upCmdBuf, m_upDisplayOut.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, m_upDisplayOut.stageBuf, 1, &reg);
+            TransitionImage(m_upCmdBuf, m_upDisplayOut.image, m_upDisplayOut.layout, VK_IMAGE_LAYOUT_GENERAL,
+                            VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+            m_vk->vkEndCommandBuffer(m_upCmdBuf);
+
+            VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &m_upCmdBuf, 0, nullptr };
+            {
+                std::unique_lock<std::mutex> qLock;
+                if (m_presentQueue == m_queue)
+                    qLock = std::unique_lock<std::mutex>(m_queueMutex);
+                if (m_vk->vkQueueSubmit(m_queue, 1, &si, m_upFence) != VK_SUCCESS)
+                    return false;
+            }
+            m_vk->vkWaitForFences(m_device, 1, &m_upFence, VK_TRUE, kWaitTimeoutNs);
+        }
+
+        return DownloadSharedToGlFbo(gl, m_upDisplayOut, dstDrawFbo, m_width, m_height);
+    }
+
     void VkUpscalerEngine::UpdateReflexMode(int desiredMode)
     {
 #if defined(VK_NV_low_latency2) && defined(VK_KHR_present_id)
@@ -3617,7 +3662,8 @@ namespace omwlinux
         float scenePaperWhiteNits,
         float frameDeltaMs,
         const CameraMeta& cam,
-        const FgSettings& fg)
+        const FgSettings& fg,
+        bool uiGamma22)
     {
         if (!m_initialized || !m_windowed || !m_swapchain || !glSceneTex)
         {
@@ -3869,7 +3915,8 @@ namespace omwlinux
             CompositePushConsts cpc{};
             cpc.fallbackUiNits = uiPaperWhiteNits;
             cpc.fallbackSdrNits = fallbackSdrNits;
-            cpc.flags = (sceneIsHdrLinear ? 1u : 0u) | (hasUiOverlay ? 2u : 0u);
+            const bool embedUiInHudless = hasUiOverlay && !fg.uiRecomposition;
+            cpc.flags = (sceneIsHdrLinear ? 1u : 0u) | (hasUiOverlay ? 2u : 0u) | (embedUiInHudless ? 4u : 0u);
             cpc.outMode = m_outMode;
             cpc.debugView = 0u;
             cpc.scenePaperWhiteNits = scenePaperWhiteNits;
@@ -4053,7 +4100,7 @@ namespace omwlinux
                         upc.uiWhiteScRgb = uiPaperWhiteNits / 80.0f;
                         upc.hasUiOverlay = (hasUiOverlay && fg.uiRecomposition) ? 1u : 0u;
                         upc.outMode = m_outMode;
-                        upc.gamma22 = 1u;
+                        upc.gamma22 = uiGamma22 ? 1u : 0u;
                         m_vk->vkCmdPushConstants(slot.cmdBuf, m_uiOverlayPipeLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(upc), &upc);
                         m_vk->vkCmdDraw(slot.cmdBuf, 3, 1, 0, 0);
                         m_vk->vkCmdEndRenderPass(slot.cmdBuf);
@@ -4187,7 +4234,7 @@ namespace omwlinux
                     upc.uiWhiteScRgb = uiPaperWhiteNits / 80.0f;
                     upc.hasUiOverlay = (hasUiOverlay && fg.uiRecomposition) ? 1u : 0u;
                     upc.outMode = m_outMode;
-                    upc.gamma22 = 1u;
+                    upc.gamma22 = uiGamma22 ? 1u : 0u;
                     m_vk->vkCmdPushConstants(slot.cmdBuf, m_uiOverlayPipeLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(upc), &upc);
                     m_vk->vkCmdDraw(slot.cmdBuf, 3, 1, 0, 0);
                     m_vk->vkCmdEndRenderPass(slot.cmdBuf);

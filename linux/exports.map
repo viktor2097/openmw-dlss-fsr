@@ -69,6 +69,7 @@
     glBufferData;
     glBufferSubData;
     glDrawBuffers;
+    glBlitFramebuffer;
     glUniformMatrix4fv;
   local:
     *;

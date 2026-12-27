@@ -8,7 +8,7 @@ layout(set = 0, binding = 3) uniform sampler2D uMvecTex;
 layout(push_constant) uniform CompositeParams {
     float fallbackUiNits;
     float fallbackSdrNits;
-    uint  flags;      // bit0=sceneIsLinearHdr, bit1=hasUiOverlay
+    uint  flags;      // bit0=sceneIsLinearHdr, bit1=hasUiOverlay, bit2=embedUiInHudless
     uint  outMode;    // 0=scRGB FP16, 1=HDR10 PQ BT.2020, 2=SDR
     uint  debugView;  // 0=Off, 1=MV Dir, 2=MV Speed, 3=Depth, 4=UI Mask, 5=UI Only
     float scenePaperWhiteNits;
@@ -109,6 +109,7 @@ void main()
     vec4 rawScene = texture(uSceneTex, inUv);
     bool isHdrScene = (pc.flags & 1u) != 0u;
     bool hasUi = (pc.flags & 2u) != 0u;
+    bool embedUiInHudless = (pc.flags & 4u) != 0u;
 
     // Pure SDR passthrough fast path (vanilla OpenMW SDR -> exact 1:1 colors)
     if (!isHdrScene && pc.outMode == 2u && pc.debugView == 0u)
@@ -121,7 +122,7 @@ void main()
             finalSdr = clamp(u.rgb + sceneSdr * (1.0 - clamp(u.a, 0.0, 1.0)), 0.0, 1.0);
         }
         outFinalColor = vec4(finalSdr, 1.0);
-        outHudlessColor = vec4(sceneSdr, 1.0);
+        outHudlessColor = vec4(embedUiInHudless ? finalSdr : sceneSdr, 1.0);
         return;
     }
 
@@ -242,5 +243,5 @@ void main()
     }
 
     outFinalColor = vec4(encodeSwapchain(finalLin, gamma22), 1.0);
-    outHudlessColor = vec4(encodeSwapchain(hudlessLin, gamma22), 1.0);
+    outHudlessColor = vec4(encodeSwapchain(embedUiInHudless ? finalLin : hudlessLin, gamma22), 1.0);
 }

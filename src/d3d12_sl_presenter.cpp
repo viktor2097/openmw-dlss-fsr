@@ -338,12 +338,24 @@ struct PSOut
     float  uiAlpha      : SV_Target2; // Single-channel UI alpha for DLSS-G
 };
 
-float3 SrgbPiecewiseToLinear(float3 s)
+float3 DecodeDisplay(float3 v, bool g22)
 {
-    s = saturate(s);
-    float3 lo = s / 12.92;
-    float3 hi = pow((s + 0.055) / 1.055, 2.4);
-    return (s <= 0.04045) ? lo : hi;
+    float3 a = abs(v);
+    float3 p = pow(max(a, 1e-7), 2.2);
+    float3 lin = g22
+        ? ((a <= 1e-7) ? 0.0 : p)
+        : ((a <= 0.04045) ? (a / 12.92) : pow((a + 0.055) / 1.055, 2.4));
+    return sign(v) * lin;
+}
+
+float3 EncodeDisplay(float3 v, bool g22)
+{
+    float3 a = abs(v);
+    float3 p = pow(max(a, 1e-7), 1.0 / 2.2);
+    float3 enc = g22
+        ? ((a <= 1e-7) ? 0.0 : p)
+        : ((a <= 0.0031308) ? (a * 12.92) : (1.055 * pow(max(a, 1e-7), 1.0 / 2.4) - 0.055));
+    return sign(v) * enc;
 }
 
 PSOut PSMain(VSOut i)
@@ -393,27 +405,30 @@ PSOut PSMain(VSOut i)
         ? max(s.rgb, 0.0)
         : pow(saturate(s.rgb), 2.2) * fallbackScale;
 
-    float3 uiPremulLin = float3(0.0, 0.0, 0.0);
+    // Composite translucent MyGUI elements in display-encoded gamma space (matching vanilla
+    // SDR OpenMW, openmw-true-hdr, and Linux composite.frag) so translucent menus and HUD bars
+    // preserve exact SDR opacity instead of letting ~4.8x too much bright HDR light bleed through.
+    float uiWhite = max(effUiScale, 0.25);
+    float3 finalLin = sceneLin;
     float  alphaOut = 0.0;
+    float4 uiSample = float4(0.0, 0.0, 0.0, 0.0);
     if (hasUi)
     {
-        float4 u = gUi.SampleLevel(gSamp, i.uv, 0);
+        uiSample = gUi.SampleLevel(gSamp, i.uv, 0);
         if (uiColorKeyBlack)
         {
-            float m = max(u.r, max(u.g, u.b));
+            float m = max(uiSample.r, max(uiSample.g, uiSample.b));
             float a = smoothstep(0.002, 0.012, m);
-            u = float4(saturate(u.rgb) * a, a);
+            uiSample = float4(saturate(uiSample.rgb) * a, a);
         }
-        alphaOut = saturate(u.a);
-        if (alphaOut > 1e-4)
+        alphaOut = saturate(uiSample.a);
+        if (alphaOut > 0.0 || max(uiSample.r, max(uiSample.g, uiSample.b)) > 0.0)
         {
-            float3 uStraight = saturate(u.rgb / alphaOut);
-            float3 uLin = uiGamma22 ? pow(uStraight, 2.2) : SrgbPiecewiseToLinear(uStraight);
-            uiPremulLin = uLin * effUiScale * alphaOut;
+            float3 sceneEnc = EncodeDisplay(sceneLin / uiWhite, uiGamma22);
+            float3 blendedEnc = saturate(uiSample.rgb) + sceneEnc * (1.0 - alphaOut);
+            finalLin = DecodeDisplay(blendedEnc, uiGamma22) * uiWhite;
         }
     }
-
-    float3 finalLin = sceneLin * (1.0 - alphaOut) + uiPremulLin;
 
     if (debugView != 0u)
     {
@@ -485,14 +500,22 @@ PSOut PSMain(VSOut i)
         else if (debugView == 5u)
         {
             // Separated MyGUI UI buffer only (proves zero 3D world leaks into UI)
-            finalLin = uiPremulLin;
+            finalLin = DecodeDisplay(saturate(uiSample.rgb), uiGamma22) * uiWhite;
             overlayUi = false;
         }
 
         if (debugView != 5u)
         {
-            float3 dbgLin = pow(saturate(dbgSrgb), 2.2) * dbgScale;
-            finalLin = overlayUi ? (dbgLin * (1.0 - alphaOut) + uiPremulLin) : dbgLin;
+            float3 dbgLin = DecodeDisplay(saturate(dbgSrgb), uiGamma22) * dbgScale;
+            if (overlayUi && hasUi)
+            {
+                float3 dbgEnc = EncodeDisplay(dbgLin / uiWhite, uiGamma22);
+                finalLin = DecodeDisplay(saturate(uiSample.rgb) + dbgEnc * (1.0 - alphaOut), uiGamma22) * uiWhite;
+            }
+            else
+            {
+                finalLin = dbgLin;
+            }
         }
     }
 
