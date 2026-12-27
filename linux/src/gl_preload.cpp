@@ -1442,12 +1442,15 @@ namespace
     {
         if (!S().glLoaded || IsCompilingDisplayList()) return;
         InternalGuard guard;
-        if (S().objMvActiveThisFrame && S().boundFboIsMainSceneColor && S().boundDrawFbo != 0)
+        if (S().objMvActiveThisFrame &&
+            (S().boundFboIsMainSceneColor || S().boundFboIsFirstPerson) &&
+            S().boundDrawFbo != 0)
         {
             const int cw = S().upscalerActiveThisFrame ? S().renderW : S().width;
             const int ch = S().upscalerActiveThisFrame ? S().renderH : S().height;
             S().objMv.AttachToBoundMainSceneFbo(
-                S().objMvGl, S().boundDrawFbo, S().width, S().height, S().mainSceneSamples, cw, ch);
+                S().objMvGl, S().boundDrawFbo, S().width, S().height,
+                S().mainSceneSamples, cw, ch, S().boundFboIsFirstPerson);
         }
         else
         {
@@ -2138,7 +2141,7 @@ namespace
     omwmv::DrawPrepResult PrepareObjMvDraw(
         bool isDisplayList, GLuint listId, bool isNonIndexed, GLenum mode, GLsizei count, const void* indices)
     {
-        if (!S().boundFboIsMainSceneColor || !S().objMv.IsAttachedOnBoundFbo() ||
+        if (!(S().boundFboIsMainSceneColor || S().boundFboIsFirstPerson) || !S().objMv.IsAttachedOnBoundFbo() ||
             !S().isTargetProcess || S().inInternal || S().inDisplayList)
             return {};
         auto it = S().scenePrograms.find(S().currentProgram);
@@ -2157,7 +2160,8 @@ namespace
             (it != S().scenePrograms.end()) ? it->second.mvModeLoc : -1,
             (it != S().scenePrograms.end()) ? it->second.prevMvpLoc : -1,
             (it != S().scenePrograms.end()) ? it->second.prevPosAttrLoc : -1,
-            (it != S().scenePrograms.end()) ? it->second.cachedMvMode : dummyMode);
+            (it != S().scenePrograms.end()) ? it->second.cachedMvMode : dummyMode,
+            S().boundFboIsFirstPerson);
     }
 
     void FinishObjMvDraw(const omwmv::DrawPrepResult& prep)
@@ -3771,16 +3775,25 @@ extern "C"
         EnsureBootstrap();
         EnsureGlExtensions();
         if (S().isTargetProcess && !S().inInternal && !S().inDisplayList &&
-            S().boundFboIsMainSceneColor && count >= 1 && transpose == GL_FALSE && value)
+            (S().boundFboIsMainSceneColor || S().boundFboIsFirstPerson) &&
+            count >= 1 && transpose == GL_FALSE && value)
         {
             if (auto it = S().scenePrograms.find(S().currentProgram); it != S().scenePrograms.end())
             {
-                if (location == it->second.invViewMatLoc && it->second.invViewMatLoc >= 0)
-                    S().objMv.OnUniformInvView(value);
-                else if (location == it->second.viewMatLoc && it->second.viewMatLoc >= 0)
-                    S().objMv.OnUniformView(value);
-                else if (location == it->second.projMatLoc && it->second.projMatLoc >= 0)
-                    S().objMv.OnUniformProj(value);
+                if (S().boundFboIsFirstPerson)
+                {
+                    if (location == it->second.projMatLoc && it->second.projMatLoc >= 0)
+                        S().objMv.OnUniformFpProj(value);
+                }
+                else
+                {
+                    if (location == it->second.invViewMatLoc && it->second.invViewMatLoc >= 0)
+                        S().objMv.OnUniformInvView(value);
+                    else if (location == it->second.viewMatLoc && it->second.viewMatLoc >= 0)
+                        S().objMv.OnUniformView(value);
+                    else if (location == it->second.projMatLoc && it->second.projMatLoc >= 0)
+                        S().objMv.OnUniformProj(value);
+                }
             }
         }
         if (S().real.glUniformMatrix4fv)

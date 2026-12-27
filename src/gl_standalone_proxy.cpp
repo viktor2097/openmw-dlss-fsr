@@ -1297,12 +1297,15 @@ namespace
     {
         if (!g_state.glLoaded || g_state.inDisplayList) return;
         InternalGuard guard;
-        if (g_state.objMvActiveThisFrame && g_state.boundFboIsMainSceneColor && g_state.logicalDrawFbo != 0)
+        if (g_state.objMvActiveThisFrame &&
+            (g_state.boundFboIsMainSceneColor || g_state.boundFboIsFirstPerson) &&
+            g_state.logicalDrawFbo != 0)
         {
             const int cw = g_state.upscalerActiveThisFrame ? g_state.renderW : g_state.width;
             const int ch = g_state.upscalerActiveThisFrame ? g_state.renderH : g_state.height;
             g_state.objMv.AttachToBoundMainSceneFbo(
-                g_state.objMvGl, g_state.logicalDrawFbo, g_state.width, g_state.height, g_state.mainSceneSamples, cw, ch);
+                g_state.objMvGl, g_state.logicalDrawFbo, g_state.width, g_state.height,
+                g_state.mainSceneSamples, cw, ch, g_state.boundFboIsFirstPerson);
         }
         else
         {
@@ -2614,7 +2617,9 @@ namespace
     inline omwmv::DrawPrepResult PrepareObjMvDraw(
         bool isDisplayList, GLuint listId, bool isNonIndexed, GLenum mode, GLsizei count, const void* indices)
     {
-        if (t_inInternal || g_state.inDisplayList || !g_state.boundFboIsMainSceneColor || !g_state.objMv.IsAttachedOnBoundFbo())
+        if (t_inInternal || g_state.inDisplayList ||
+            !(g_state.boundFboIsMainSceneColor || g_state.boundFboIsFirstPerson) ||
+            !g_state.objMv.IsAttachedOnBoundFbo())
             return {};
         ProgramInfo* info = GetProgramInfo(g_state.currentProgram);
         const bool writesObjMv = (info != nullptr) && ((info->flags & kProgObjMvFrag) != 0) && (info->prevMvpLoc >= 0);
@@ -2632,7 +2637,8 @@ namespace
             info ? info->mvModeLoc : -1,
             info ? info->prevMvpLoc : -1,
             info ? info->prevPosAttrLoc : -1,
-            info ? info->cachedMvMode : dummyMode);
+            info ? info->cachedMvMode : dummyMode,
+            g_state.boundFboIsFirstPerson);
     }
 
     inline void FinishObjMvDraw(const omwmv::DrawPrepResult& prep)
@@ -2705,17 +2711,26 @@ namespace
 
     void APIENTRY Hook_glUniformMatrix4fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value)
     {
-        if (!t_inInternal && !g_state.inDisplayList && g_state.boundFboIsMainSceneColor &&
+        if (!t_inInternal && !g_state.inDisplayList &&
+            (g_state.boundFboIsMainSceneColor || g_state.boundFboIsFirstPerson) &&
             count >= 1 && transpose == GL_FALSE && value)
         {
             if (const ProgramInfo* info = GetProgramInfo(g_state.currentProgram))
             {
-                if (location == info->invViewMatLoc && info->invViewMatLoc >= 0)
-                    g_state.objMv.OnUniformInvView(value);
-                else if (location == info->viewMatLoc && info->viewMatLoc >= 0)
-                    g_state.objMv.OnUniformView(value);
-                else if (location == info->projMatLoc && info->projMatLoc >= 0)
-                    g_state.objMv.OnUniformProj(value);
+                if (g_state.boundFboIsFirstPerson)
+                {
+                    if (location == info->projMatLoc && info->projMatLoc >= 0)
+                        g_state.objMv.OnUniformFpProj(value);
+                }
+                else
+                {
+                    if (location == info->invViewMatLoc && info->invViewMatLoc >= 0)
+                        g_state.objMv.OnUniformInvView(value);
+                    else if (location == info->viewMatLoc && info->viewMatLoc >= 0)
+                        g_state.objMv.OnUniformView(value);
+                    else if (location == info->projMatLoc && info->projMatLoc >= 0)
+                        g_state.objMv.OnUniformProj(value);
+                }
             }
         }
         g_state.ext.glUniformMatrix4fv(location, count, transpose, value);

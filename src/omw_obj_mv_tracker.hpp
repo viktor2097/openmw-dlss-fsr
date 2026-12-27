@@ -52,6 +52,9 @@ namespace omwmv
     inline constexpr GLenum kGlClampToEdge             = 0x812F;
     inline constexpr GLenum kGlTextureWrapS            = 0x2802;
     inline constexpr GLenum kGlTextureWrapT            = 0x2803;
+    inline constexpr GLenum kGlDrawBuffer0             = 0x8825;
+    inline constexpr GLenum kGlDrawBuffer1             = 0x8826;
+    inline constexpr GLenum kGlDrawBuffer2             = 0x8827;
 
     // Sentinel written into GL_COLOR_ATTACHMENT2 (RG16F) for static/untracked pixels.
     // Must stay below FP16 max (65504) and far above any valid UV motion vector ([-2..+2]).
@@ -522,12 +525,19 @@ namespace omwmv
             color2MaskKnown_ = false;
         }
 
-        // ---- Camera uniform capture (MainScene only) ----
+        // ---- Camera uniform capture (MainScene & First-Person) ----
         void OnUniformProj(const GLfloat* val) noexcept
         {
             if (!val) return;
             curProj_ = Mat4d::FromFloats(val);
             haveCurProj_ = true;
+        }
+
+        void OnUniformFpProj(const GLfloat* val) noexcept
+        {
+            if (!val) return;
+            curFpProj_ = Mat4d::FromFloats(val);
+            haveCurFpProj_ = true;
         }
 
         void OnUniformView(const GLfloat* val) noexcept
@@ -604,15 +614,19 @@ namespace omwmv
             return velTex_ != 0;
         }
 
-        void AttachToBoundMainSceneFbo(const GlApi& gl, GLuint fbo, int width, int height, int samples, int clearW = 0, int clearH = 0)
+        void AttachToBoundMainSceneFbo(const GlApi& gl, GLuint fbo, int width, int height, int samples, int clearW = 0, int clearH = 0, bool isFirstPerson = false)
         {
             c2AttachedOnBoundFbo_ = false;
             drawBuffersHasC2_ = false;
+            boundFboIsFirstPerson_ = isFirstPerson;
             if (fbo == 0 || !EnsureVelocityTargets(gl, width, height, samples))
                 return;
 
             const bool useMsaa = (samples > 1 && velMsaaRbo_ != 0 && gl.glFramebufferRenderbuffer != nullptr);
-            if (attachedFbo_ != fbo || attachedSamples_ != (useMsaa ? samples : 1))
+            const int effSamples = useMsaa ? samples : 1;
+            GLuint& cachedFbo = isFirstPerson ? attachedFpFbo_ : attachedFbo_;
+            int& cachedSamples = isFirstPerson ? attachedFpSamples_ : attachedSamples_;
+            if (cachedFbo != fbo || cachedSamples != effSamples)
             {
                 if (useMsaa)
                     gl.glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, kGlColorAttachment2, GL_RENDERBUFFER, velMsaaRbo_);
@@ -625,12 +639,36 @@ namespace omwmv
                         gl.glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, kGlColorAttachment2, GL_RENDERBUFFER, 0);
                     else
                         gl.glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, kGlColorAttachment2, GL_TEXTURE_2D, 0, 0);
-                    attachedFbo_ = 0;
-                    attachedSamples_ = 0;
+                    cachedFbo = 0;
+                    cachedSamples = 0;
                     return;
                 }
-                attachedFbo_ = fbo;
-                attachedSamples_ = useMsaa ? samples : 1;
+                cachedFbo = fbo;
+                cachedSamples = effSamples;
+
+                // Ensure COLOR_ATTACHMENT2 is active in the FBO's draw-buffer list even if
+                // the app does not re-issue glDrawBuffers every frame (e.g. first-person FBO).
+                if (isFirstPerson && gl.glDrawBuffers)
+                {
+                    GLint b0 = GL_NONE, b1 = GL_NONE, b2 = GL_NONE;
+                    gl.glGetIntegerv(kGlDrawBuffer0, &b0);
+                    gl.glGetIntegerv(kGlDrawBuffer1, &b1);
+                    gl.glGetIntegerv(kGlDrawBuffer2, &b2);
+                    if (b0 == static_cast<GLint>(kGlColorAttachment0) && b2 != static_cast<GLint>(kGlColorAttachment2))
+                    {
+                        const GLenum upgraded[3]{
+                            static_cast<GLenum>(b0),
+                            static_cast<GLenum>(b1),
+                            kGlColorAttachment2
+                        };
+                        gl.glDrawBuffers(3, upgraded);
+                    }
+                    drawBuffersHasC2_ = true;
+                }
+            }
+            else if (isFirstPerson)
+            {
+                drawBuffersHasC2_ = true;
             }
 
             clearW_ = (clearW > 0 && clearW < velW_) ? clearW : velW_;
@@ -661,6 +699,7 @@ namespace omwmv
             }
             c2AttachedOnBoundFbo_ = false;
             drawBuffersHasC2_ = false;
+            boundFboIsFirstPerson_ = false;
         }
 
         // Called from hooked glDrawBuffers on MainScene FBO. Returns true if upgraded & issued internally.
@@ -701,7 +740,7 @@ namespace omwmv
 
         void OnPostMainSceneClear(const GlApi& gl, GLbitfield mask) noexcept
         {
-            if (!c2AttachedOnBoundFbo_ || !drawBuffersHasC2_ || (mask & GL_COLOR_BUFFER_BIT) == 0)
+            if (!c2AttachedOnBoundFbo_ || boundFboIsFirstPerson_ || !drawBuffersHasC2_ || (mask & GL_COLOR_BUFFER_BIT) == 0)
                 return;
             ClearColor2Sentinel(gl);
             clearedThisFrame_ = true;
@@ -738,7 +777,7 @@ namespace omwmv
             if (scissorEnabled_) gl.glEnable(kGlScissorTest);
         }
 
-        // ---- Per-draw preparation on MainScene ----
+        // ---- Per-draw preparation on MainScene & First-Person ----
         DrawPrepResult PrepareMainSceneDraw(
             const GlApi& gl,
             bool isDisplayList,
@@ -751,7 +790,8 @@ namespace omwmv
             GLint mvModeLoc,
             GLint prevMvpLoc,
             GLint prevPosAttrLoc,
-            float& cachedProgMvMode)
+            float& cachedProgMvMode,
+            bool isFirstPerson = false)
         {
             DrawPrepResult res{};
             if (!c2AttachedOnBoundFbo_)
@@ -772,7 +812,7 @@ namespace omwmv
                 return res;
 
             // Lazy single sentinel clear if app did not issue glClear(GL_COLOR_BUFFER_BIT) after glDrawBuffers
-            if (!clearedThisFrame_) [[unlikely]]
+            if (!clearedThisFrame_ && !isFirstPerson) [[unlikely]]
             {
                 ClearColor2Sentinel(gl);
                 clearedThisFrame_ = true;
@@ -786,21 +826,36 @@ namespace omwmv
                 }
             };
 
-            // Wait until current-frame invView is captured on MainScene
-            if (!haveCurInvView_) [[unlikely]]
+            // First-person viewmodels live directly in camera/view space (MV), so
+            // prevClip = prevFpProj * prevMV * prevPos gives exact on-screen weapon-swing
+            // & hand-animation velocity independent of camera pan/strafe.
+            Mat3x4d fpModel{};
+            if (isFirstPerson)
             {
-                setMode(0.0f);
-                return res;
+                fpModel = mvStack_[mvDepth_];
             }
-
-            if (!curModelValid_)
+            else
             {
-                curModel_ = MulAffine(curInvView_, mvStack_[mvDepth_]);
-                curModelValid_ = true;
+                // Wait until current-frame invView is captured on MainScene
+                if (!haveCurInvView_) [[unlikely]]
+                {
+                    setMode(0.0f);
+                    return res;
+                }
+                if (!curModelValid_)
+                {
+                    curModel_ = MulAffine(curInvView_, mvStack_[mvDepth_]);
+                    curModelValid_ = true;
+                }
             }
-            const Mat3x4d& curModel = curModel_;
+            const Mat3x4d& curModel = isFirstPerson ? fpModel : curModel_;
+            const double posEpsSq = isFirstPerson ? (1e-3 * 1e-3) : curPosEpsSq_;
+            const double rotEpsSq = isFirstPerson ? 1e-7 : kStaticRotThreshSq;
+            const Mat4d& prevMatForMvp = isFirstPerson ? prevFpProj_ : prevViewProj_;
+            const bool havePrevMat = isFirstPerson ? havePrevFpProj_ : havePrevCamera_;
 
-            // Classify draw key (display list vs dynamic RigGeometry VBO vs static VBO)
+            // Classify draw key (display list vs dynamic RigGeometry VBO vs static VBO).
+            // Isolate first-person draws via bit 0x80 so a 1st-person weapon never collides with an NPC's identical mesh.
             DrawKey key{};
             GLuint actualVbo = 0;
             bool isDynVbo = false;
@@ -808,7 +863,7 @@ namespace omwmv
 
             if (isDisplayList)
             {
-                key.kind = 1;
+                key.kind = isFirstPerson ? 0x81u : 1u;
                 key.idA = listId;
             }
             else
@@ -828,7 +883,7 @@ namespace omwmv
                 }
                 if (isDynVbo)
                 {
-                    key.kind = 2;
+                    key.kind = isFirstPerson ? 0x82u : 2u;
                     key.idA = isNonIndexed ? 0u : boundElemBuf_;
                     key.idB = mode;
                     key.count = static_cast<uint32_t>(count > 0 ? count : 0);
@@ -836,7 +891,7 @@ namespace omwmv
                 }
                 else
                 {
-                    key.kind = 0;
+                    key.kind = isFirstPerson ? 0x80u : 0u;
                     key.idA = actualVbo;
                     key.idB = isNonIndexed ? 0u : boundElemBuf_;
                     key.count = static_cast<uint32_t>(count > 0 ? count : 0);
@@ -860,7 +915,7 @@ namespace omwmv
             wroteAnyObjMvThisFrame_ = true;
 
             FrameArena& prevA = arena_[curArena_ ^ 1];
-            if (!havePrevCamera_ || prevA.draws.empty()) [[unlikely]]
+            if (!havePrevMat || prevA.draws.empty()) [[unlikely]]
             {
                 setMode(0.0f);
                 return res;
@@ -906,7 +961,7 @@ namespace omwmv
                     const int32_t head = slot->head;
                     if (head >= 0)
                     {
-                        const bool checkFullKey = (key.kind != 1);
+                        const bool checkFullKey = ((key.kind & 0x7Fu) != 1u);
                         TrackedDraw& headDraw = prevA.draws[static_cast<size_t>(head)];
                         if (headDraw.nextInBucket < 0)
                         {
@@ -919,7 +974,7 @@ namespace omwmv
                                     const double rSq = RotDiffSq(curModel, headDraw.model);
                                     headDraw.used = 1;
                                     slot->head = -1;
-                                    if (!isDynVbo && pSq < curPosEpsSq_ && rSq < kStaticRotThreshSq)
+                                    if (!isDynVbo && pSq < posEpsSq && rSq < rotEpsSq)
                                     {
                                         setMode(0.0f);
                                         return res;
@@ -947,7 +1002,7 @@ namespace omwmv
                                     if (pSq <= kMaxMatchDistSq)
                                     {
                                         const double rSq = RotDiffSq(curModel, pd.model);
-                                        if (!isDynVbo && pSq < curPosEpsSq_ && rSq < kStaticRotThreshSq)
+                                        if (!isDynVbo && pSq < posEpsSq && rSq < rotEpsSq)
                                         {
                                             pd.used = 1;
                                             if (i == slot->head)
@@ -993,17 +1048,17 @@ namespace omwmv
 
             if (!isDynVbo)
             {
-                if (matchedPosSq < curPosEpsSq_ && matchedRotSq < kStaticRotThreshSq)
+                if (matchedPosSq < posEpsSq && matchedRotSq < rotEpsSq)
                 {
                     setMode(0.0f);
                     return res;
                 }
 
-                // Rigid moving object: compute PrevProj * PrevView * PrevModel in double.
+                // Rigid moving object (world: PrevProj*PrevView*PrevModel; 1st-person: PrevFpProj*PrevMV).
                 if (prevMvpLoc >= 0)
                 {
                     float mvpF[16];
-                    MulProjAffineToFloats(prevViewProj_, prevD.model, mvpF);
+                    MulProjAffineToFloats(prevMatForMvp, prevD.model, mvpF);
                     gl.glUniformMatrix4fv(prevMvpLoc, 1, GL_FALSE, mvpF);
                 }
                 setMode(1.0f);
@@ -1037,7 +1092,7 @@ namespace omwmv
             if (prevMvpLoc >= 0)
             {
                 float mvpF[16];
-                MulProjAffineToFloats(prevViewProj_, prevD.model, mvpF);
+                MulProjAffineToFloats(prevMatForMvp, prevD.model, mvpF);
                 gl.glUniformMatrix4fv(prevMvpLoc, 1, GL_FALSE, mvpF);
             }
 
@@ -1111,6 +1166,16 @@ namespace omwmv
             {
                 havePrevCamera_ = false;
             }
+            if (haveCurFpProj_)
+            {
+                prevFpProj_ = curFpProj_;
+                havePrevFpProj_ = true;
+            }
+            else if (haveCurProj_ && !havePrevFpProj_)
+            {
+                prevFpProj_ = curProj_;
+                havePrevFpProj_ = true;
+            }
 
             if (cameraCut || !havePrevCamera_ || arena_[curArena_].draws.empty())
             {
@@ -1141,11 +1206,13 @@ namespace omwmv
             haveCurView_ = false;
             haveCurInvView_ = false;
             haveCurProj_ = false;
+            haveCurFpProj_ = false;
             curModelValid_ = false;
             clearedThisFrame_ = false;
             wroteAnyObjMvThisFrame_ = false;
             c2AttachedOnBoundFbo_ = false;
             drawBuffersHasC2_ = false;
+            boundFboIsFirstPerson_ = false;
             ++frameIdx_;
         }
 
@@ -1158,6 +1225,17 @@ namespace omwmv
                 c2AttachedOnBoundFbo_ = false;
                 drawBuffersHasC2_ = false;
             }
+            if (fbo != 0 && fbo == attachedFpFbo_)
+            {
+                attachedFpFbo_ = 0;
+                attachedFpSamples_ = 0;
+                if (boundFboIsFirstPerson_)
+                {
+                    c2AttachedOnBoundFbo_ = false;
+                    drawBuffersHasC2_ = false;
+                    boundFboIsFirstPerson_ = false;
+                }
+            }
         }
 
         void OnFboModified(GLuint fbo) noexcept
@@ -1166,6 +1244,11 @@ namespace omwmv
             {
                 attachedFbo_ = 0;
                 attachedSamples_ = 0;
+            }
+            if (fbo != 0 && fbo == attachedFpFbo_)
+            {
+                attachedFpFbo_ = 0;
+                attachedFpSamples_ = 0;
             }
         }
 
@@ -1178,8 +1261,11 @@ namespace omwmv
             velW_ = velH_ = velSamples_ = 0;
             attachedFbo_ = 0;
             attachedSamples_ = 0;
+            attachedFpFbo_ = 0;
+            attachedFpSamples_ = 0;
             c2AttachedOnBoundFbo_ = false;
             drawBuffersHasC2_ = false;
+            boundFboIsFirstPerson_ = false;
         }
 
         void DestroyAllGlResources(const GlApi& gl)
@@ -1459,16 +1545,20 @@ namespace omwmv
         bool haveCurView_ = false;
         bool haveCurInvView_ = false;
         bool haveCurProj_ = false;
+        bool haveCurFpProj_ = false;
         bool curModelValid_ = false;
         Mat3x4d curView_ = Mat3x4d::Identity();
         Mat3x4d curInvView_ = Mat3x4d::Identity();
         Mat3x4d curModel_ = Mat3x4d::Identity();
         Mat4d curProj_ = Mat4d::Identity();
+        Mat4d curFpProj_ = Mat4d::Identity();
         double curPosEpsSq_ = 0.02 * 0.02;
 
         bool havePrevCamera_ = false;
+        bool havePrevFpProj_ = false;
         Mat3x4d prevView_ = Mat3x4d::Identity();
         Mat4d prevProj_ = Mat4d::Identity();
+        Mat4d prevFpProj_ = Mat4d::Identity();
         Mat4d prevViewProj_ = Mat4d::Identity();
         bool havePrevEye_ = false;
         double prevEye_[3]{};
@@ -1486,8 +1576,11 @@ namespace omwmv
         int velSamples_ = 0;
         GLuint attachedFbo_ = 0;
         int attachedSamples_ = 0;
+        GLuint attachedFpFbo_ = 0;
+        int attachedFpSamples_ = 0;
         bool c2AttachedOnBoundFbo_ = false;
         bool drawBuffersHasC2_ = false;
+        bool boundFboIsFirstPerson_ = false;
         bool clearedThisFrame_ = false;
         bool wroteAnyObjMvThisFrame_ = false;
 

@@ -394,8 +394,22 @@ fragment up_mvec(target=RT_UpMvec) {
         vec2 sceneUv = gl_FragCoord.xy / omw.resolution;
         vec2 renderUv = gl_FragCoord.xy / rRes;
 
-        // First-person hands/weapon are camera-locked (zero camera-induced motion vector).
-        // Without this, world background depth bleeds 10-50px/frame rotation MVs onto the sword!
+        // 1. Real per-object rigid & CPU-skinned motion vectors from GL MRT-3 (GL_COLOR_ATTACHMENT2, RG16F).
+        // Covers both world actors/creatures/banners AND animated 1st-person hands/weapons (swings, draws, spells).
+        // Static/untracked pixels carry sentinel 65000.0 and fall through below.
+        if (omwUpHasObjMv > 0.5)
+        {
+            vec2 objMv = omw_Texture2D(omwUpObjMv, sceneUv).rg;
+            if (abs(objMv.x) < 16.0 && abs(objMv.y) < 16.0)
+            {
+                omw_FragColor = vec4(objMv, 0.0, 1.0);
+                return;
+            }
+        }
+
+        // 2. Idle/static first-person hands & weapon are camera-locked (zero camera-induced MV).
+        // Because static 1st-person draws overwrite MRT-3 with sentinel 65000.0, world actors behind
+        // the weapon never bleed through, and idle weapons cleanly resolve to exact (0, 0).
         if (omwUpHasFpDepth > 0.5)
         {
             float fpD = omw_Texture2D(omwUpFpDepth, sceneUv).r;
@@ -406,18 +420,6 @@ fragment up_mvec(target=RT_UpMvec) {
 #endif
             {
                 omw_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
-                return;
-            }
-        }
-
-        // Real per-object rigid & CPU-skinned motion vectors from GL MRT-3 (GL_COLOR_ATTACHMENT2, RG16F).
-        // Static/untracked pixels carry sentinel 65000.0 and fall through to camera-only reprojection.
-        if (omwUpHasObjMv > 0.5)
-        {
-            vec2 objMv = omw_Texture2D(omwUpObjMv, sceneUv).rg;
-            if (abs(objMv.x) < 16.0 && abs(objMv.y) < 16.0)
-            {
-                omw_FragColor = vec4(objMv, 0.0, 1.0);
                 return;
             }
         }
